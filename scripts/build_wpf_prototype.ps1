@@ -9,4 +9,3 @@ $references = @("PresentationCore", "PresentationFramework", "WindowsBase") | Fo
 & (Join-Path $framework "csc.exe") /nologo /target:winexe /platform:x64 /reference:System.Xaml.dll @references "/out:$output" (Join-Path $PSScriptRoot "wpf_prototype.cs")
 if ($LASTEXITCODE) { throw "WPF compilation failed" }
 $output
-
