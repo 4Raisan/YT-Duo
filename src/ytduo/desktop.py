@@ -232,7 +232,8 @@ class WindowChrome:
                 return
             left, top, right, bottom = bounds
             x = max(left, min(rect.left, right - (rect.right-rect.left)))
-            y = max(top, min(rect.top, bottom - (rect.bottom-rect.top)))
+            # Tk can settle one physical pixel taller after native placement.
+            y = max(top, min(rect.top, bottom - (rect.bottom-rect.top) - 1))
             if (x, y) != (rect.left, rect.top):
                 self.user.SetWindowPos(self.hwnd, None, x, y, 0, 0, 0x0015)
 

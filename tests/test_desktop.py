@@ -64,7 +64,7 @@ class NativeDragTests(unittest.TestCase):
         chrome.user.GetWindowRect.side_effect = rectangle
         chrome.user.PhysicalToLogicalPointForPerMonitorDPI.side_effect = logical
         chrome.keep_on_screen()
-        chrome.user.SetWindowPos.assert_called_once_with(123, None, 80, 228, 0, 0, 0x0015)
+        chrome.user.SetWindowPos.assert_called_once_with(123, None, 80, 227, 0, 0, 0x0015)
 
     def test_negative_monitor_origins_are_preserved_when_fitting(self):
         chrome = desktop.WindowChrome.__new__(desktop.WindowChrome)
