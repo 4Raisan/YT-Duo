@@ -567,6 +567,20 @@ class DownloadFlow(GuiTestCase):
 
 
 class FailureHandling(GuiTestCase):
+    def test_offline_single_can_retry_in_the_same_window(self):
+        url = "https://youtu.be/abcdefghijk"
+        self.app.url_var.set(url)
+        with mock.patch.object(engine, "run_item", side_effect=[
+                OSError("getaddrinfo failed"), fake_report(self.root)]):
+            self.app.download_single()
+            self.assertTrue(pump_until(self.tk, lambda: self.app.worker is None))
+            self.assertEqual(self.app.output_var.get(), self.root)
+            self.assertEqual(self.app.queue_items(), [url])
+            self.assertIn("No connection", self.app.log.get("1.0", "end"))
+            self.app.start_queue()
+            self.assertTrue(pump_until(self.tk, lambda: self.app.worker is None))
+            self.assertIn("1 downloaded", self.app.status_label.cget("text"))
+
     def test_failed_item_is_reported_not_raised(self):
         def fake_run_item(url, index, total, settings, emit, should_stop=None, **kwargs):
             emit("item_failed", {"index": index, "reason": "video unavailable",

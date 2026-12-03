@@ -127,12 +127,13 @@ class YtDuoApp:
     def _save_settings(self):
         data = dict(self.saved)
         data.update({
-            "destination_layout": 1,
+            "destination_layout": 2,
             "mode": self.mode_var.get(),
             "max_height": self._selected_height(),
             "output_dir": self.output_var.get(),
             "use_archive": bool(self.archive_var.get()),
             "cookies_from_browser": self.cookies_var.get().strip() or None,
+            "cookie_fallback": self.cookie_fallback_var.get(),
             "theme": self.theme_name,
             "audio_format": self.audio_format_var.get(),
             "audio_bitrate": self.audio_bitrate_var.get() or None,
@@ -381,6 +382,9 @@ class YtDuoApp:
         if "error" in result:
             # A failed network probe is not proof that a URL is invalid.
             error = result["error"].lower()
+            if error.startswith("no connection"):
+                self._set_link_status("No connection · retry when online", "warning")
+                return
             invalid = any(word in error for word in ("no extractor", "unsupported", "invalid", "not available", "unavailable video", "video unavailable", "removed", "private video"))
             self._set_link_status("Invalid / unavailable" if invalid else "Could not verify",
                                   "danger" if invalid else "text_dim")
@@ -909,7 +913,13 @@ class YtDuoApp:
         defaults = Settings()
         destination = self.saved.get("output_dir") or defaults.output_dir
         legacy_default = os.path.join(defaults.root, "downloads")
-        if not self.saved.get("destination_layout") and os.path.normcase(os.path.abspath(destination)) == os.path.normcase(legacy_default):
+        legacy_paths = []
+        if not self.saved.get("destination_layout"):
+            legacy_paths.append(legacy_default)
+        if self.saved.get("destination_layout") != 2:
+            legacy_paths.append(os.path.join(defaults.root, "YT-Duo Downloads"))
+        if any(os.path.normcase(os.path.abspath(destination)) == os.path.normcase(path)
+               for path in legacy_paths):
             destination = defaults.output_dir
         self.output_var = tk.StringVar(value=destination)
 
@@ -963,6 +973,10 @@ class YtDuoApp:
         self.status_label.pack(side="left")
         self.detail_label = self._label(top, "", "small", "text_dim")
         self.detail_label.pack(side="right")
+        self.recovery_label = self._label(self.progress_frame, "", "small", "text_dim")
+        self.recovery_label.configure(wraplength=440, justify="left")
+        self.browser_retry_button = tk.Button(self.progress_frame, text="Choose browser and retry",
+                                              command=self._choose_browser_and_retry)
 
         self.progress_line = tk.Frame(self.progress_frame, bg=self.palette["bg"])
         self.progress_line.pack(fill="x")
@@ -1015,7 +1029,9 @@ class YtDuoApp:
         cookie_row.grid(row=1, column=1, sticky="w", padx=(14, 0), pady=(6, 0))
         self.cookies_var = tk.StringVar(
             value=self.saved.get("cookies_from_browser") or "")
-        browser_values = ["", "chrome", "firefox", "edge", "brave", "opera"]
+        self.cookie_browsers = ("chrome", "firefox", "edge", "brave", "opera")
+        browser_values = ["", *self.cookie_browsers]
+        self.cookie_fallback_var = tk.StringVar(value=self.saved.get("cookie_fallback", "brave,chrome"))
         self.cookies_combo = tk.OptionMenu(
             cookie_row, self.cookies_var, *browser_values)
         self.cookies_combo.configure(
@@ -1030,9 +1046,8 @@ class YtDuoApp:
             activeforeground=self.palette["accent_text"],
             font=self.fonts["small"], bd=0)
         self.cookies_combo.pack(side="left")
-        self._label(cookie_row, "only needed for age-gated videos",
-                    "small", "text_faint", "surface").pack(side="left",
-                                                          padx=(10, 0))
+        tk.Button(cookie_row, text="Browser fallback…", command=self._edit_browser_fallback).pack(
+            side="left", padx=(8, 0))
 
         self.archive_var = tk.IntVar(
             value=1 if self.saved.get("use_archive", True) else 0)
@@ -1614,6 +1629,8 @@ class YtDuoApp:
             max_height=self._selected_height(),
             use_archive=bool(self.archive_var.get()),
             cookies_from_browser=self.cookies_var.get().strip() or None,
+            cookie_fallback=tuple(browser for browser in self.cookie_fallback_var.get().split(",")
+                                  if browser in self.cookie_browsers),
             media_type=self.media_var.get(),
             audio_format=self.audio_format_var.get(),
             audio_bitrate=self.audio_bitrate_var.get() or None,
@@ -1659,14 +1676,14 @@ class YtDuoApp:
                 initialdir=os.path.expanduser("~"))
             if not chosen:
                 return False
-            self.output_var.set(chosen)
             try:
-                destination = self._make_settings().media_output_dir
+                destination = settings.replace(output_dir=chosen).media_output_dir
                 os.makedirs(destination, exist_ok=True)
                 with tempfile.TemporaryFile(dir=destination):
                     pass
             except OSError:
                 return False
+            self.output_var.set(chosen)
         if not engine.find_ffmpeg(settings) or not engine.find_ffprobe(settings):
             messagebox.showerror(
                 "YT-Duo", "ffmpeg/ffprobe not found.\n"
@@ -1707,7 +1724,7 @@ class YtDuoApp:
             return
         self._start(urls, queued=True)
 
-    def _start(self, urls, queued=False):
+    def _start(self, urls, queued=False, retry_settings=None):
         if self._installing_update:
             return False
         if self.worker and self.worker.is_alive():
@@ -1715,7 +1732,8 @@ class YtDuoApp:
         from .split import SplitError
         self.split_hint.configure(text="HH:MM:SS · replay only", fg=self.palette["text_faint"])
         try:
-            settings = self._make_settings(include_split=True).replace(numbered=True if queued else None)
+            settings = retry_settings or self._make_settings(include_split=True).replace(
+                numbered=True if queued else None)
             # The worker validates each queued URL against fresh metadata.
             # The entry preview may describe a different, shorter video.
         except SplitError as exc:
@@ -1725,10 +1743,16 @@ class YtDuoApp:
             return False
         if not self._preflight(settings):
             return
-        settings = settings.replace(output_dir=self.output_var.get())
+        if retry_settings is None:
+            settings = settings.replace(output_dir=self.output_var.get())
+        self._last_run_settings = settings
+        self.recovery_label.pack_forget()
+        self.browser_retry_button.pack_forget()
+        self.progress_line.pack(fill="x")
         self._save_settings()
 
         self.bridge.reset()
+        self._take_pending_links()  # Late additions are still visible in the queue.
         self._log_user_hidden = False
         self.toggle_log(True)
         self._set_running(True)
@@ -1907,10 +1931,10 @@ class YtDuoApp:
             value = float(pct)
         except ValueError:
             value = 0.0
-        self.progress.set_indeterminate(False)
+        self.progress.set_indeterminate(not pct)
         self.progress.set(value)
         self.status_label.configure(text=f"[{d['index']}] Downloading…")
-        bits = [d.get("percent", "")]
+        bits = [d.get("percent", ""), d.get("transfer_size", "")]
         if d.get("speed"):
             bits.append(d["speed"])
         if d.get("eta"):
@@ -1943,8 +1967,46 @@ class YtDuoApp:
                 f"{report['video_codec']}/{report['audio_codec']}", "ok")
         self.append_log(f"    {os.path.basename(report['path'])}", "muted")
 
+    def _edit_browser_fallback(self):
+        from tkinter import simpledialog
+        value = simpledialog.askstring(
+            "Browser fallback", "Enter browsers to enable in retry order, separated by commas. "
+            "Leave blank to disable. Available: " + ", ".join(self.cookie_browsers),
+            initialvalue=self.cookie_fallback_var.get(), parent=self.root)
+        if value is not None:
+            browsers = [name.strip().lower() for name in value.split(",") if name.strip()]
+            if any(name not in self.cookie_browsers for name in browsers):
+                messagebox.showerror("Browser fallback", "Choose browsers from the supported list.",
+                                     parent=self.root)
+                return
+            self.cookie_fallback_var.set(",".join(dict.fromkeys(browsers)))
+            self._save_settings()
+
+    def _choose_browser_and_retry(self):
+        from tkinter import simpledialog
+        choice = simpledialog.askstring(
+            "Choose browser and retry", "Browser: " + ", ".join(self.cookie_browsers),
+            initialvalue=self.cookies_var.get(), parent=self.root)
+        if choice is None:
+            return
+        choice = choice.strip().lower()
+        if choice not in self.cookie_browsers:
+            messagebox.showerror("Browser", "Choose a supported browser.", parent=self.root)
+            return
+        settings = self._last_run_settings.replace(cookies_from_browser=choice)
+        self._start(self._failed_urls, retry_settings=settings)
+
+    def _on_browser_retry(self, d):
+        browser = {"brave": "Brave", "chrome": "Google Chrome"}.get(d["browser"], d["browser"])
+        text = f"Trying {browser} cookies… Change the order in Options."
+        self.status_label.configure(text=text)
+        self.append_log(text, "info")
+
     def _on_item_failed(self, d):
         self.append_log(f"    failed: {d['reason']}", "error")
+        if d.get("url") and d["url"] not in self.queue_items():
+            self.queue_list.insert("end", d["url"])
+            self._refresh_queue_ui()
 
     def _on_item_skipped(self, d):
         self.append_log(f"[{d['index']}] already downloaded — skipped", "muted")
@@ -1985,6 +2047,16 @@ class YtDuoApp:
         prefix = "Cancelled — " if cancelled else "Done — "
         text = prefix + ", ".join(parts)
         self.status_label.flash(text, "danger" if (failed or cancelled) else "success")
+        failures = [item for item in summary.get("results", ()) if not item.get("ok")]
+        if failures and failures[-1].get("gui_action"):
+            last = failures[-1]
+            self.recovery_label.configure(text=f"{last['reason']} {last['gui_action']}")
+            self.progress_line.pack_forget()
+            self.recovery_label.pack(anchor="w")
+            self._failed_urls = [item["url"] for item in failures]
+            if last.get("category") in engine.AUTH_FAILURES:
+                self.browser_retry_button.pack(anchor="w", pady=(4, 0))
+            self._set_progress_visible(True)
         self.detail_label.configure(text="")
         self.append_log(text, "error" if (failed or cancelled) else "ok")
         if completed and not cancelled and self.open_after_var.get() and self.current_output:

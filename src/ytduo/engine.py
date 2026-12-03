@@ -164,31 +164,72 @@ class EngineLogger:
 
     def error(self, msg):
         text = strip_ansi(msg).strip()
-        if text:
+        if text and text not in self.warnings:
+            self.warnings.append(text)
             self.emit("warning", {"message": text})
 
 
-def _make_hook(label, index, emit, should_stop=None):
+class TransferProgress:
+    """Track bytes for one item across its separately fetched streams."""
+
+    def __init__(self, formats):
+        self.sizes = {label: fmt.get("filesize") or fmt.get("filesize_approx")
+                      for label, fmt in formats.items() if fmt}
+        self.estimated = {label for label, fmt in formats.items()
+                          if fmt and not fmt.get("filesize")}
+        self.received = {}
+
+    def update(self, label, data):
+        received = data.get("downloaded_bytes")
+        exact = data.get("total_bytes")
+        if data.get("status") == "finished":
+            exact = received or exact
+        if exact:
+            self.sizes[label] = exact
+            self.estimated.discard(label)
+        elif data.get("total_bytes_estimate"):
+            self.sizes[label] = data["total_bytes_estimate"]
+            self.estimated.add(label)
+        self.received[label] = received or (exact if data.get("status") == "finished" else 0) or 0
+        done = sum(self.received.values())
+        total = sum(self.sizes.values()) if all(self.sizes.values()) else 0
+        size = ("~" if self.estimated else "") + format_size(total) if total else "unknown"
+        return {"percent": f"{min(100, 100 * done / total):.1f}%" if total else "",
+                "transfer_size": f"{format_size(done) if done else '0 B'} / {size}"}
+
+
+def _make_hook(label, index, emit, should_stop=None, transfer=None):
     """Translate yt-dlp's progress dicts into ``progress``/``stream_done`` events.
 
     ``should_stop`` is polled between chunks so a Cancel click interrupts a
     large in-flight download instead of waiting for it to finish.
     """
 
+    last_update = None
+
     def hook(d):
+        nonlocal last_update
         if should_stop is not None and should_stop():
             raise Cancelled()
 
         status = d.get("status")
         if status == "downloading":
+            now = time.monotonic()
+            if last_update is not None and now - last_update < 0.1:
+                return
+            last_update = now
             emit("progress", {
                 "index": index,
                 "label": label,
                 "percent": strip_ansi(d.get("_percent_str", "")).strip(),
                 "speed": strip_ansi(d.get("_speed_str", "")).strip(),
                 "eta": strip_ansi(d.get("_eta_str", "")).strip(),
+                **(transfer.update(label, d) if transfer else {}),
             })
         elif status == "finished":
+            if transfer:
+                emit("progress", {"index": index, "label": label, "speed": "", "eta": "",
+                                  **transfer.update(label, d)})
             total = d.get("total_bytes") or d.get("total_bytes_estimate")
             emit("stream_done", {
                 "index": index,
@@ -202,6 +243,10 @@ def _make_hook(label, index, emit, should_stop=None):
 # ── Error classification ─────────────────────────────────────────────
 
 ERROR_HINTS = [
+    *[(token, "No connection. Reconnect and retry.") for token in
+      ("getaddrinfo failed", "name resolution", "name or service not known",
+       "network is unreachable", "network unreachable", "no route to host",
+       "winerror 10051", "winerror 10065", "nodename nor servname")],
     ("no extractor for this host", "host not supported by yt-dlp"),
     ("unsupported url", "host not supported by yt-dlp"),
     ("is not a valid url", "not a valid URL"),
@@ -224,6 +269,61 @@ ERROR_HINTS = [
     ("no space left", "disk full"),
     ("ffmpeg", "ffmpeg failed"),
 ]
+
+
+AUTH_FAILURES = {"youtube_verification", "youtube_age_verification", "cookie_database", "cookie_decryption"}
+
+
+def failure_info(exc):
+    message = str(exc).lower().replace("’", "'")
+    rules = (
+        ("cookie_database", ("could not copy", "could not find", "database is locked"),
+         "Could not read the browser cookie database.",
+         "Close the selected browser completely or choose another browser and retry.",
+         "Close the selected browser or retry with --cookies-from-browser BROWSER."),
+        ("cookie_decryption", ("dpapi", "failed to decrypt", "cannot decrypt", "app-bound"),
+         "Could not decrypt the browser cookies.",
+         "Choose another browser and retry.",
+         "Retry with another --cookies-from-browser BROWSER."),
+        ("youtube_age_verification", ("confirm your age", "age-restricted", "age restricted"),
+         "YouTube requires age verification.",
+         "Choose browser and retry with an account that can play the video.",
+         "Retry with --cookies-from-browser BROWSER using an account that can play the video."),
+        ("youtube_verification", ("sign in to confirm", "confirm you're not a bot"),
+         "YouTube requested sign-in verification.",
+         "Choose browser and retry after signing in to YouTube there.",
+         "Sign in to YouTube and retry with --cookies-from-browser BROWSER."),
+        ("offline", ("getaddrinfo failed", "name resolution", "network is unreachable",
+                     "network unreachable", "no route to host", "winerror 10051"),
+         "No connection.", "Reconnect and retry.", "Reconnect and retry."),
+        ("interrupted", ("timeout", "timed out", "connection reset", "connection aborted", "incomplete read"),
+         "The network transfer was interrupted.", "Check your connection and retry.",
+         "Check your connection and retry."),
+        ("unavailable", ("private video", "video unavailable", "private or deleted"),
+         "The video is private or unavailable.", "Check that you can open the video.",
+         "Check that your account can open the video."),
+    )
+    for category, phrases, reason, gui, cli in rules:
+        if category == "cookie_database" and "cookie" not in message:
+            continue
+        if any(phrase in message for phrase in phrases):
+            return {"category": category, "reason": reason, "gui_action": gui, "cli_action": cli}
+    return {"category": "other", "reason": classify_error(exc), "gui_action": "", "cli_action": ""}
+
+
+def run_with_cookie_fallback(url, index, total, settings, emit, should_stop, confirm_redownload):
+    sources = dict.fromkeys((settings.cookies_from_browser, *settings.cookie_fallback))
+    for attempt, source in enumerate(sources, 1):
+        if should_stop():
+            raise Cancelled()
+        if attempt > 1:
+            emit("browser_retry", {"browser": source})
+        try:
+            return run_item(url, index, total, settings.replace(cookies_from_browser=source),
+                            emit, should_stop, confirm_redownload=confirm_redownload)
+        except Exception as exc:
+            if attempt == len(sources) or failure_info(exc)["category"] not in AUTH_FAILURES:
+                raise
 
 
 def classify_error(exc):
@@ -321,7 +421,7 @@ RETRYABLE = (
 
 
 def fetch_stream(url, fmt, outtmpl, label, settings, index=0, emit=None,
-                 should_stop=None):
+                 should_stop=None, transfer=None):
     """Download one selected stream. Returns (filepath, info).
 
     Stream URLs are short-lived and high-bitrate streams are occasionally
@@ -345,7 +445,7 @@ def fetch_stream(url, fmt, outtmpl, label, settings, index=0, emit=None,
             opts.pop("download_archive", None)
             opts["format"] = fmt["format_id"]
             opts["outtmpl"] = outtmpl
-            opts["progress_hooks"] = [_make_hook(label, index, emit, should_stop)]
+            opts["progress_hooks"] = [_make_hook(label, index, emit, should_stop, transfer)]
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True)
 
@@ -817,7 +917,7 @@ def run_music(url, index, title, formats, settings, emit, should_stop=None):
                    "audio": selector.describe(fmt, True)})
     source, _ = fetch_stream(url, fmt, os.path.join(settings.audio_dir,
                              "%(id)s_audio.%(ext)s"), "Audio", settings,
-                             index, emit, should_stop)
+                             index, emit, should_stop, TransferProgress({"Audio": fmt}))
     family = selector.codec_family(selector.acodec_of(fmt))
     extension = "mp3" if settings.audio_format == "mp3" else {
         "mp4a": "m4a", "opus": "opus", "vorbis": "ogg", "mp3": "mp3",
@@ -904,14 +1004,15 @@ def run_item(url, index, total, settings, emit=None, should_stop=None,
     })
 
     video_path = audio_path = None
+    transfer = TransferProgress({"Video": video_fmt, "Audio": audio_fmt})
     try:
         video_path, _ = fetch_stream(
             url, video_fmt, os.path.join(settings.video_dir, "%(id)s_video.%(ext)s"),
-            "Video", settings, index, emit, should_stop)
+            "Video", settings, index, emit, should_stop, transfer)
         if audio_fmt:
             audio_path, _ = fetch_stream(
                 url, audio_fmt, os.path.join(settings.audio_dir, "%(id)s_audio.%(ext)s"),
-                "Audio", settings, index, emit, should_stop)
+                "Audio", settings, index, emit, should_stop, transfer)
 
         report = merge(index, title, video_path, audio_path, video_fmt,
                        audio_fmt, settings, emit)
@@ -965,8 +1066,8 @@ def run_batch(urls, settings, emit=None, should_stop=None, take_more=None,
 
         item_settings = settings.replace(numbered=queue_mode if settings.numbered is None else settings.numbered)
         try:
-            report = run_item(url, position, total, item_settings, emit,
-                              should_stop, confirm_redownload=confirm_redownload)
+            report = run_with_cookie_fallback(url, position, total, item_settings, emit,
+                                              should_stop, confirm_redownload)
             if report.get("skipped") is True:
                 results.append({"url": url, "ok": True, "skipped": True})
             else:
@@ -978,15 +1079,10 @@ def run_batch(urls, settings, emit=None, should_stop=None, take_more=None,
             interrupted_index = position
             break
         except Exception as exc:
-            detail = str(exc)
-            results.append({"url": url, "ok": False,
-                            "reason": classify_error(exc),
-                            "detail": detail})
-            emit("item_failed", {
-                "index": position,
-                "reason": classify_error(exc),
-                "detail": detail,
-            })
+            failure = {"url": url, "ok": False, "index": position,
+                       **failure_info(exc)}
+            results.append(failure)
+            emit("item_failed", failure)
         # Anything queued while we were busy joins the run.
         if take_more is not None and not should_stop():
             try:

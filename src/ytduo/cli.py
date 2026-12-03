@@ -219,6 +219,8 @@ class ConsoleRenderer:
         if self.quiet:
             return
         parts = [f"{d['label']}  {d['percent']}"]
+        if d.get("transfer_size"):
+            parts.append(d["transfer_size"])
         if d["speed"]:
             parts.append(f"at {d['speed']}")
         if d["eta"]:
@@ -252,7 +254,12 @@ class ConsoleRenderer:
 
     def _on_item_failed(self, d):
         self._newline_if_needed()
-        self._w(f"        FAILED  {d['reason']}\n\n")
+        action = d.get("cli_action", "")
+        self._w(f"        FAILED  {d['reason']} {action}\n\n")
+
+    def _on_browser_retry(self, d):
+        self._newline_if_needed()
+        self._w(f"        Trying browser {d['browser']}\n")
 
     def _on_item_skipped(self, d):
         self._newline_if_needed()

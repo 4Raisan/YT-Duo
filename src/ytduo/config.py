@@ -19,6 +19,7 @@ import os
 import sys
 
 DEFAULT_MODE = "best"
+DEFAULT_COOKIE_FALLBACK = ("brave", "chrome")
 
 #: Environment override for the mode. Named after the project: YTDUO_MODE.
 ENV_MODE = "YTDUO_MODE"
@@ -175,6 +176,7 @@ class Settings:
         ffmpeg_path=None,
         ffprobe_path=None,
         cookies_from_browser=None,
+        cookie_fallback=DEFAULT_COOKIE_FALLBACK,
         cookie_file=None,
         require_supported_host=True,
         max_height=None,
@@ -191,7 +193,7 @@ class Settings:
         self.link_file = self._abs(link_file)
         self.config_file = self._abs(config_file)
         default_output = DEFAULT_SUBDIRS["output"]
-        if not output_dir and root is None and os.environ.get("YTDUO_INSTALLED") == "1":
+        if not output_dir and root is None and sys.platform == "win32":
             default_output = os.path.join(user_downloads_folder(), default_output)
         self.output_dir = self._abs(output_dir or default_output)
         self.video_dir = self._abs(video_dir or DEFAULT_SUBDIRS["video"])
@@ -207,6 +209,7 @@ class Settings:
         self.ffmpeg_path = ffmpeg_path
         self.ffprobe_path = ffprobe_path
         self.cookies_from_browser = cookies_from_browser
+        self.cookie_fallback = tuple(dict.fromkeys(cookie_fallback))
         self.cookie_file = self._abs(cookie_file) if cookie_file else None
         self.require_supported_host = require_supported_host
         self.max_height = int(max_height) if max_height else None
@@ -287,6 +290,7 @@ class Settings:
             "ffmpeg_path": self.ffmpeg_path,
             "ffprobe_path": self.ffprobe_path,
             "cookies_from_browser": self.cookies_from_browser,
+            "cookie_fallback": self.cookie_fallback,
             "cookie_file": self.cookie_file,
             "require_supported_host": self.require_supported_host,
             "max_height": self.max_height,

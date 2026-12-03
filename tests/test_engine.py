@@ -784,5 +784,69 @@ class FailFastHosts(TempWorkspace):
                          "host not supported by yt-dlp")
 
 
+class DownloadRecovery(unittest.TestCase):
+    def test_combined_progress_across_streams_and_resume(self):
+        progress = engine.TransferProgress({"Video": {"filesize": 80}, "Audio": {"filesize_approx": 20}})
+        video = progress.update("Video", {"status": "finished", "total_bytes": 80})
+        self.assertEqual(video["transfer_size"], "80 B / ~100 B")
+        for _ in range(2):
+            audio = progress.update("Audio", {"downloaded_bytes": 10, "total_bytes": 20})
+            self.assertEqual(audio, {"transfer_size": "90 B / 100 B", "percent": "90.0%"})
+
+    def test_missing_audio_size_keeps_total_unknown(self):
+        progress = engine.TransferProgress({"Video": {"filesize": 80}, "Audio": {"format_id": "251"}})
+        result = progress.update("Video", {"downloaded_bytes": 40})
+        self.assertEqual(result, {"transfer_size": "40 B / unknown", "percent": ""})
+
+    def test_windows_dns_failure_has_actionable_message(self):
+        message = "Unable to download webpage: [Errno 11001] getaddrinfo failed"
+        self.assertIn("No connection", engine.classify_error(Exception(message)))
+
+    def test_windows_portable_defaults_to_known_downloads(self):
+        with mock.patch.object(config.sys, "platform", "win32"), mock.patch.object(
+                config, "user_downloads_folder", return_value=config.os.path.abspath("redirected")):
+            settings = config.Settings()
+        self.assertEqual(settings.output_dir, config.os.path.abspath("redirected/YT-Duo Downloads"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+class BrowserRecovery(unittest.TestCase):
+    def test_authentication_fallback_is_ordered_and_deduplicated(self):
+        settings = config.Settings(cookies_from_browser="chrome",
+                                   cookie_fallback=("chrome", "edge", "firefox"))
+        events = []
+        with mock.patch.object(engine, "run_item", side_effect=[
+            RuntimeError("Could not copy Chrome cookie database"),
+            RuntimeError("Failed to decrypt cookies using DPAPI"),
+            {"path": "finished.mp4"},
+        ]) as run:
+            report = engine.run_with_cookie_fallback(
+                "https://youtu.be/example", 1, 1, settings,
+                lambda name, data: events.append((name, data)), lambda: False, None)
+        self.assertEqual(report["path"], "finished.mp4")
+        self.assertEqual([call.args[3].cookies_from_browser for call in run.call_args_list],
+                         ["chrome", "edge", "firefox"])
+        self.assertEqual([data["browser"] for _, data in events], ["edge", "firefox"])
+
+    def test_offline_failure_never_switches_browser(self):
+        settings = config.Settings(cookie_fallback=("firefox",))
+        with mock.patch.object(engine, "run_item", side_effect=OSError("getaddrinfo failed")) as run:
+            with self.assertRaises(OSError):
+                engine.run_with_cookie_fallback("link", 1, 1, settings, mock.Mock(),
+                                                lambda: False, None)
+        run.assert_called_once()
+
+class DefaultBrowserRecovery(unittest.TestCase):
+    def test_age_verification_tries_brave_then_chrome_after_anonymous(self):
+        settings = config.Settings()
+        with mock.patch.object(engine, "run_item", side_effect=[
+                RuntimeError("Sign in to confirm your age"),
+                RuntimeError("Could not copy Brave cookie database"),
+                {"path": "finished.mp4"}]) as run:
+            result = engine.run_with_cookie_fallback(
+                "https://youtu.be/example", 1, 1, settings, mock.Mock(), lambda: False, None)
+        self.assertEqual(result["path"], "finished.mp4")
+        self.assertEqual([call.args[3].cookies_from_browser for call in run.call_args_list],
+                         [None, "brave", "chrome"])

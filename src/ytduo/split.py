@@ -574,11 +574,16 @@ def run(info, index, settings, emit, should_stop=None):
                     selected = plan(reader, start, end, float(info["duration"]))
                     planned.append((label, fmt, reader, selected))
                 inputs, received = [], 0
+                progress = engine.TransferProgress({
+                    label: {"filesize": sum(last - first + 1 for _, _, first, last in selected[1])}
+                    for label, _, _, selected in planned
+                })
                 for label, fmt, reader, selected in planned:
                     source = os.path.join(work, label + "." + fmt["ext"])
                     for done, total in transfer(reader, selected, source):
                         emit("progress", {"index": index, "label": label,
-                            "percent": f"{100*done/total:.1f}%", "speed": "", "eta": ""})
+                            "speed": "", "eta": "", **progress.update(label, {
+                                "downloaded_bytes": done, "total_bytes": total})})
                     received += reader.received
                     emit("stream_done", {"index": index, "label": label,
                         "size": engine.format_size(reader.received)})
