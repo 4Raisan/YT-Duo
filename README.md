@@ -18,19 +18,19 @@
 
 ## Download
 
-**v4.7.3 · [All downloads](https://github.com/4Raisan/YT-Duo/releases/tag/v4.7.3)**
+**v4.7.6 · [All downloads](https://github.com/4Raisan/YT-Duo/releases/tag/v4.7.6)**
 
 | Platform | Download |
 | --- | --- |
-| Windows 10/11 x64 | [Portable EXE](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.3/YT-Duo-4.7.3-Portable.exe) · [Setup](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.3/YT-Duo-4.7.3-Setup.exe) |
-| Linux | [Launcher](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.3/YT-Duo-4.7.3-Linux.sh) |
-| macOS | [Launcher](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.3/YT-Duo-4.7.3-macOS.command) |
+| Windows 10/11 x64 | [Portable EXE](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-Portable.exe) · [Setup](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-Setup.exe) |
+| Linux | [Launcher](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-Linux.sh) |
+| macOS | [Launcher](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-macOS.command) |
 
 **Windows:** Python, Tk, yt-dlp, YouTube JS helpers, FFmpeg, FFprobe, and Deno are included—no separate dependency installation.
 
 **Linux/macOS and source installs:** follow the [dependency setup guide](Releases/README.md#dependencies).
 
-Windows builds are unsigned. Unix downloads are Python launchers, not native app bundles; native macOS GUI execution is unverified. See the [download guide](Releases/README.md) for setup, [source ZIP](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.3/YT-Duo-4.7.3-source.zip), and [checksums](https://github.com/4Raisan/YT-Duo/releases/latest/download/SHA256SUMS.txt).
+Windows builds are unsigned. Unix downloads are Python launchers, not native app bundles; native macOS GUI execution is unverified. See the [download guide](Releases/README.md) for setup, [source ZIP](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-source.zip), and [checksums](https://github.com/4Raisan/YT-Duo/releases/latest/download/SHA256SUMS.txt).
 
 For newer downloads, see the [latest release](https://github.com/4Raisan/YT-Duo/releases/latest).
 
@@ -40,7 +40,7 @@ For newer downloads, see the [latest release](https://github.com/4Raisan/YT-Duo/
 2. Choose **Video** or **Music**, then your quality. Music supports original audio or MP3.
 3. Click **Download**, or enable **Auto download** for verified pastes.
 
-Use **Browse** to change the save folder. Setup defaults to your Windows Downloads folder; portable saves beside the EXE. Music goes into the **Audio** subfolder. Working files and settings stay in a private folder. Single files use the title; queues keep numbered positions.
+Use **Browse** to change the save folder. Current Windows source and local builds default to the YT-Duo Downloads folder inside Downloads. Music goes into the **Audio** subfolder. Working files and settings stay in a private folder. Single files use the title; queues keep numbered positions.
 
 Also included: queues, pause/resume/stop, duplicate-download prompts, eight themes, adjustable text size, and update checks.
 

@@ -163,7 +163,12 @@ def build_source(output):
     target = Path(output) / ("YT-Duo-" + version() + "-source.zip")
     tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
-        for name in sorted(filter(None, tracked)):
+        local_release_inputs = (
+            "scripts/build_wpf_prototype.ps1",
+            "scripts/wpf_prototype.cs",
+            "tests/windows_runtime_smoke.ps1",
+        )
+        for name in sorted(set(filter(None, tracked)).union(local_release_inputs)):
             if name.startswith("Releases/") and name != "Releases/README.md":
                 continue
             path = ROOT / name
