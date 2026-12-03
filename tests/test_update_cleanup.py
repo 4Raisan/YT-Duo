@@ -22,19 +22,18 @@ class Maintenance {
     static int Main(string[] args) {
         if (args[0] == "cleanup") { Invoke("CleanupUpdateStage"); return 0; }
         string cache = args[1];
-        string current = Path.Combine(cache, new string('a',64));
-        string old = Path.Combine(cache, new string('b',64));
-        string live = Path.Combine(cache, new string('c',64));
-        using (FileStream lease = new FileStream(Path.Combine(live,"in-use.lock"), FileMode.Open, FileAccess.Read, FileShare.Read)) {
-            Invoke("PruneIdleRuntimes",cache,current);
-            Invoke("PruneShellHelpers",cache,Path.Combine(cache,"shell",new string('d',64),"helper.exe"),current);
-            if (!Directory.Exists(Path.Combine(cache,"shell",new string('e',64)))) return 4;
-            if (!Directory.Exists(current) || Directory.Exists(old) || !Directory.Exists(live)) return 2;
+        string target = Path.Combine(cache, new string('a',64));
+        string file = Path.Combine(target, "personal.txt");
+        using (FileStream lease = new FileStream(Path.Combine(target,"in-use.lock"), FileMode.Open, FileAccess.Read, FileShare.Read)) {
+            try { Invoke("PreserveDamagedRuntime", target); return 2; }
+            catch (TargetInvocationException error) {
+                if (!(error.InnerException is IOException) || !File.Exists(file)) return 3;
+            }
         }
-        Invoke("PruneIdleRuntimes",cache,current);
-        if (Directory.Exists(live) || !Directory.Exists(Path.Combine(cache,"user-data"))) return 3;
-        Invoke("PruneShellHelpers",cache,Path.Combine(cache,"shell",new string('d',64),"helper.exe"),current);
-        if (Directory.Exists(Path.Combine(cache,"shell",new string('e',64)))) return 5;
+        Invoke("PreserveDamagedRuntime", target);
+        string[] backups = Directory.GetDirectories(cache, "*.preserved-*");
+        if (Directory.Exists(target) || backups.Length != 1 ||
+            File.ReadAllText(Path.Combine(backups[0], "personal.txt")) != "keep") return 4;
         return 0;
     }
 }
@@ -45,15 +44,14 @@ class Maintenance {
         subprocess.run([str(compiler),"/nologo","/main:Maintenance","/reference:System.Windows.Forms.dll",
             "/reference:System.IO.Compression.dll","/out:"+str(self.executable),str(launcher),str(source)],
             check=True,capture_output=True,timeout=30)
-    def test_all_idle_runtimes_removed_but_live_and_unknown_directories_preserved(self):
+    def test_runtime_repair_respects_lease_and_preserves_unknown_files(self):
         cache = self.root / "cache"
-        for name in ("a"*64,"b"*64,"c"*64,"user-data"):
-            folder = cache/name;folder.mkdir(parents=True)
-            (folder/"in-use.lock").touch()
-        for name in ("d"*64,"e"*64,"user-data"):
-            folder=cache/"shell"/name;folder.mkdir(parents=True)
-            (folder/"helper.exe").write_bytes(b"helper")
-        subprocess.run([str(self.executable),"prune",str(cache)],check=True,timeout=20)
+        target = cache / ("a" * 64)
+        target.mkdir(parents=True)
+        (target / "in-use.lock").touch()
+        (target / "personal.txt").write_text("keep")
+        subprocess.run([str(self.executable), "repair", str(cache)], check=True, timeout=20)
+
     def test_update_stage_is_removed_only_inside_owned_temp_directory(self):
         with tempfile.TemporaryDirectory(prefix="ytduo-update-") as stage:
             source=Path(stage)/"YT-Duo-99.0.0-Portable.exe";source.write_bytes(b"stage")

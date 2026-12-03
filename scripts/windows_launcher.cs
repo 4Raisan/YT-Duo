@@ -123,6 +123,12 @@ class Launcher {
     static extern bool SetDllDirectory(string path);
 
     static string CacheRoot() {
+        string isolated = Environment.GetEnvironmentVariable("YTDUO_RUNTIME_ROOT");
+        if (!String.IsNullOrWhiteSpace(isolated)) {
+            string location = Path.GetFullPath(isolated);
+            Directory.CreateDirectory(location);
+            return location;
+        }
         string[] roots = { Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                            Environment.GetEnvironmentVariable("TEMP"),
                            Environment.GetEnvironmentVariable("TMP") };
@@ -164,43 +170,38 @@ class Launcher {
         return target;
     }
 
-    static void PruneIdleRuntimes(string cache, string current) {
-        DirectoryInfo[] versions = new DirectoryInfo(cache).GetDirectories();
-        Array.Sort(versions, delegate(DirectoryInfo a, DirectoryInfo b) {
-            return b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc);
-        });
-        foreach (DirectoryInfo version in versions) {
-            if (!System.Text.RegularExpressions.Regex.IsMatch(version.Name, "^[a-f0-9]{64}$") ||
-                (version.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-            if (version.FullName == current) continue;
-            string lease = Path.Combine(version.FullName, "in-use.lock");
-            // Legacy caches without a lease may belong to an older running app.
-            if (!File.Exists(lease)) continue;
-            try {
-                using (FileStream test = new FileStream(lease, FileMode.Open,
-                       FileAccess.ReadWrite, FileShare.None)) {}
-                // Called under extract.lock; another launcher cannot race us.
-                Directory.Delete(version.FullName, true);
-            } catch (IOException) {} catch (UnauthorizedAccessException) {}
-        }
+    static bool RegularPath(string path, bool directory) {
+        if (directory ? !Directory.Exists(path) : !File.Exists(path)) return false;
+        return (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0;
     }
 
-    static void PruneShellHelpers(string cache, string current, string currentRuntime) {
-        // PruneIdleRuntimes has already removed inactive leased runtimes.
-        // Any other remaining runtime may still need its own shell helper.
-        foreach (DirectoryInfo runtime in new DirectoryInfo(cache).GetDirectories()) {
-            if (runtime.FullName != currentRuntime &&
-                System.Text.RegularExpressions.Regex.IsMatch(runtime.Name, "^[a-f0-9]{64}$")) return;
+    static bool RuntimeReady(string root) {
+        string internalDir = Path.Combine(root, "_internal");
+        string tools = Path.Combine(internalDir, "tools");
+        return RegularPath(root, true) && RegularPath(internalDir, true) &&
+            RegularPath(tools, true) && RegularPath(Path.Combine(root, "YT-Duo.exe"), false) &&
+            RegularPath(Path.Combine(internalDir, "base_library.zip"), false) &&
+            RegularPath(Path.Combine(tools, "ffmpeg.exe"), false) &&
+            RegularPath(Path.Combine(tools, "ffprobe.exe"), false) &&
+            RegularPath(Path.Combine(tools, "deno.exe"), false);
+    }
+
+    static string PreserveDamagedRuntime(string target) {
+        if (!Directory.Exists(target)) return null;
+        if (!RegularPath(target, true))
+            throw new IOException("The runtime folder is redirected. Use a different cache or restore the folder.");
+        string lease = Path.Combine(target, "in-use.lock");
+        string backup = target + ".preserved-" + Guid.NewGuid().ToString("N");
+        try {
+            if (File.Exists(lease)) {
+                if (!RegularPath(lease, false)) throw new IOException("The runtime lease is redirected.");
+                using (new FileStream(lease, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {}
+            }
+            Directory.Move(target, backup);
+        } catch (IOException error) {
+            throw new IOException("Cannot move the damaged runtime. Close all YT-Duo windows and Explorer windows in the cache, then retry. " + error.Message, error);
         }
-        DirectoryInfo root = new DirectoryInfo(Path.Combine(cache, "shell"));
-        if (!root.Exists) return;
-        foreach (DirectoryInfo folder in root.GetDirectories()) {
-            if (folder.FullName == Path.GetDirectoryName(current) ||
-                !System.Text.RegularExpressions.Regex.IsMatch(folder.Name, "^[a-f0-9]{64}$") ||
-                (folder.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-            try { Directory.Delete(folder.FullName, true); }
-            catch (IOException) {} catch (UnauthorizedAccessException) {}
-        }
+        return backup;
     }
 
     [STAThread]
@@ -234,7 +235,7 @@ class Launcher {
             }
             if (gate == null) throw new IOException("Another startup is still extracting. Try again shortly.");
             using (gate) {
-                if (!Directory.Exists(target)) {
+                if (!RuntimeReady(target)) {
                     string stage = Path.Combine(cache, "stage-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(stage);
                     try {
@@ -251,9 +252,20 @@ class Launcher {
                                 using (FileStream output = File.Create(destination)) input.CopyTo(output);
                             }
                         }
-                        if (!File.Exists(Path.Combine(stage, "YT-Duo.exe")))
+                        if (!RuntimeReady(stage))
                             throw new InvalidDataException("The application payload is incomplete.");
-                        Directory.Move(stage, target);
+                        string backup = PreserveDamagedRuntime(target);
+                        try { Directory.Move(stage, target); }
+                        catch (Exception error) {
+                            if (backup != null) {
+                                try { Directory.Move(backup, target); }
+                                catch (IOException) {}
+                                catch (UnauthorizedAccessException) {}
+                                throw new IOException("Runtime activation failed. Previous files are preserved at " +
+                                    (Directory.Exists(backup) ? backup : target) + ". " + error.Message, error);
+                            }
+                            throw;
+                        }
                     } finally {
                         if (Directory.Exists(stage)) Directory.Delete(stage, true);
                     }
@@ -261,9 +273,9 @@ class Launcher {
                 string leasePath = Path.Combine(target, "in-use.lock");
                 if (!File.Exists(leasePath)) using (File.Create(leasePath)) {}
                 lease = new FileStream(leasePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                PruneIdleRuntimes(cache, target);
-                shellHelper = PrepareShell(cache);
-                PruneShellHelpers(cache, shellHelper, target);
+
+
+
             }
             if (!File.Exists(executable)) throw new IOException("The cached app is missing. Remove its runtime cache and retry.");
             ProcessStartInfo start = new ProcessStartInfo(executable);
@@ -284,6 +296,11 @@ class Launcher {
                 return child.ExitCode;
             }
         } catch (Exception error) {
+            string errorReport = Environment.GetEnvironmentVariable("YTDUO_STARTUP_ERROR_REPORT");
+            if (!String.IsNullOrWhiteSpace(errorReport)) {
+                File.WriteAllText(errorReport, error.Message);
+                return 1;
+            }
             MessageBox.Show("YT-Duo could not start.\n\n" + error.Message,
                 "YT-Duo", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
