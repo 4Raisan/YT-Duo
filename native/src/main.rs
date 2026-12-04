@@ -1600,7 +1600,7 @@ impl eframe::App for Desktop {
 
 fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([730.0, 420.0])
+        .with_inner_size([730.0, MIN_WINDOW_HEIGHT])
         .with_min_inner_size([675.0, MIN_WINDOW_HEIGHT])
         .with_decorations(false);
     if let Ok(icon) = image::load_from_memory(ICON) {
