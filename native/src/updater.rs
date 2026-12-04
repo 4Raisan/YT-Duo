@@ -144,6 +144,8 @@ fn request(ctx: &egui::Context, root: &Path, args: &[&str]) -> Receiver<Value> {
 }
 
 pub fn launch_verified_setup(path: &Path) -> std::io::Result<()> {
-    Command::new(path).args(["/SILENT", "/NORESTART"]).spawn()?;
+    Command::new(path)
+        .args(["/VERYSILENT", "/SP-", "/NORESTART"])
+        .spawn()?;
     Ok(())
 }
