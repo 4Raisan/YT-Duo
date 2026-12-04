@@ -1,0 +1,127 @@
+"""JSON-lines worker for the native frontend. The Tk UI is never imported."""
+import json
+import sys
+import threading
+
+from ytduo import engine, selector
+from ytduo.config import Settings, read_user_config
+from ytduo.gui_worker import EventBridge
+
+
+def bootstrap():
+    settings = Settings()
+    saved = read_user_config(settings)
+    print(json.dumps({"output_dir": settings.output_dir, **saved}), flush=True)
+
+
+def preview():
+    request = json.loads(sys.stdin.readline())
+    settings = Settings(
+        socket_timeout=12, download_attempts=1,
+        cookies_from_browser=request.get("browser"))
+    url = request["url"]
+    try:
+        if not engine.is_host_supported(url):
+            result = {"status": "invalid", "message": "Unsupported link"}
+        else:
+            info = engine.probe(url, settings)
+            formats = info.get("formats") or []
+            heights = {mode: sorted(selector.available_heights(formats, mode), reverse=True)
+                       for mode in ("best", "efficient", "compat")}
+            try:
+                selector.pick_music(formats, "best")
+                audio = True
+            except selector.NoSuitableFormat:
+                audio = False
+            result = {"status": "ready", "heights": heights, "audio": audio}
+    except Exception as error:
+        failure = engine.failure_info(error)
+        category = failure["category"]
+        invalid = category == "unavailable" or any(
+            text in str(error).lower() for text in ("incomplete youtube id", "invalid url"))
+        result = {"status": "invalid" if invalid else "unverified", "message": failure["reason"]}
+    print(json.dumps(result), flush=True)
+
+
+def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--rust-release":
+        from ytduo.native_updates import check_release
+        print(json.dumps(check_release(sys.argv[2], sys.argv[3])), flush=True)
+        return
+    if len(sys.argv) == 4 and sys.argv[1] == "--stage-rust-setup":
+        from ytduo.native_updates import stage_setup
+        try:
+            result = {"path": stage_setup(sys.argv[2], sys.argv[3])}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+            result = {"error": str(error)}
+        print(json.dumps(result), flush=True)
+        return
+    if sys.argv[1:] == ["--preview"]:
+        preview()
+        return
+    if sys.argv[1:] == ["--settings"]:
+        bootstrap()
+        return
+    stream = open(sys.stdin.fileno(), "rb", buffering=0, closefd=False)
+    def emit(event, data):
+        print(json.dumps({"event": event, "data": data}, default=str), flush=True)
+
+    try:
+        request = json.loads(stream.readline())
+        settings = Settings(**request["settings"])
+        urls = request["urls"]
+    except (ValueError, TypeError, KeyError) as error:
+        emit("worker_error", {"reason": engine.classify_error(error)})
+        return
+
+    bridge = EventBridge()
+    confirmation = threading.Condition()
+    answers = []
+    pending = []
+    pending_lock = threading.Lock()
+
+    def take_more():
+        with pending_lock:
+            links = list(pending)
+            pending.clear()
+        return links
+
+    def confirm(url):
+        with confirmation:
+            emit("confirm_redownload", {"url": url})
+            confirmation.wait_for(lambda: answers or bridge.cancelled, timeout=5)
+            return bool(answers and answers.pop(0))
+
+    def controls():
+        try:
+            for line in stream:
+                command = json.loads(line)
+                action = command["action"]
+                if action == "pause":
+                    bridge.request_pause()
+                elif action == "resume":
+                    bridge.request_resume()
+                elif action == "add":
+                    with pending_lock:
+                        pending.extend(command["urls"])
+                elif action == "confirm":
+                    with confirmation:
+                        answers.append(command["approved"])
+                        confirmation.notify_all()
+                elif action == "stop":
+                    return
+        finally:
+            bridge.request_cancel()
+            with confirmation:
+                confirmation.notify_all()
+
+    threading.Thread(target=controls, daemon=True).start()
+    try:
+        engine.run_batch(urls, settings, emit=emit, should_stop=bridge.checkpoint,
+                         take_more=take_more, confirm_redownload=confirm)
+    except Exception as error:
+        emit("worker_error", {"reason": engine.classify_error(error)})
+
+
+if __name__ == "__main__":
+    main()
