@@ -87,9 +87,13 @@ def main():
                     split_start=53.25, split_end=58.25, require_supported_host=False,
                     media_type=media, audio_format=encoding, use_archive=False)
                 before = len(received)
+                transfers = []
                 with mock.patch.object(engine, "probe", return_value=info), \
                      mock.patch.object(engine, "fetch_stream", side_effect=AssertionError("Full fetch forbidden")):
-                    summary = engine.run_batch(["synthetic"], settings)
+                    summary = engine.run_batch(["synthetic"], settings,
+                        emit=lambda event, data: transfers.append(data) if event == "progress" else None)
+                assert transfers and all(event["speed"] and event["eta"] for event in transfers), transfers
+                assert transfers[-1]["downloaded_bytes"] == transfers[-1]["total_bytes"], transfers[-1]
                 assert summary["completed"] == 1, summary
                 output = summary["results"][0]["report"]["path"]
                 data = json.loads(command(args.ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", output))

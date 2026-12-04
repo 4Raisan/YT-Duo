@@ -37,7 +37,7 @@ def main():
             info = {"id": "YtDuoTest00" + str(number), "title": title, "formats": [fmt]}
             url = "https://youtu.be/" + info["id"]
             payload = base64.b64decode(encoded)
-            def fetch(url, fmt, target, label, current, index, emit, should_stop):
+            def fetch(url, fmt, target, label, current, index, emit, should_stop, transfer=None):
                 path = Path(current.audio_dir if label == "Audio" else current.video_dir) / name
                 path.write_bytes(payload)
                 return str(path), info

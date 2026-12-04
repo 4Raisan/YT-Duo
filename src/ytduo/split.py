@@ -580,10 +580,19 @@ def run(info, index, settings, emit, should_stop=None):
                 })
                 for label, fmt, reader, selected in planned:
                     source = os.path.join(work, label + "." + fmt["ext"])
+                    track_started = time.monotonic()
                     for done, total in transfer(reader, selected, source):
+                        transfer_state = progress.update(label, {
+                            "downloaded_bytes": done, "total_bytes": total})
+                        elapsed = max(0.1, time.monotonic() - track_started)
+                        rate = done / elapsed
+                        remaining = transfer_state["total_bytes"] - transfer_state["downloaded_bytes"]
+                        eta_seconds = math.ceil(remaining / rate) if rate else 0
+                        minutes, seconds = divmod(max(0, eta_seconds), 60)
                         emit("progress", {"index": index, "label": label,
-                            "speed": "", "eta": "", **progress.update(label, {
-                                "downloaded_bytes": done, "total_bytes": total})})
+                            "speed": engine.format_size(rate) + "/s" if rate else "",
+                            "eta": f"{minutes:02d}:{seconds:02d}" if rate else "",
+                            **transfer_state})
                     received += reader.received
                     emit("stream_done", {"index": index, "label": label,
                         "size": engine.format_size(reader.received)})

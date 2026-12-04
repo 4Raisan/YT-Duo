@@ -791,12 +791,12 @@ class DownloadRecovery(unittest.TestCase):
         self.assertEqual(video["transfer_size"], "80 B / ~100 B")
         for _ in range(2):
             audio = progress.update("Audio", {"downloaded_bytes": 10, "total_bytes": 20})
-            self.assertEqual(audio, {"transfer_size": "90 B / 100 B", "percent": "90.0%"})
+            self.assertEqual(audio, {"transfer_size": "90 B / 100 B", "percent": "90.0%", "downloaded_bytes": 90, "total_bytes": 100})
 
     def test_missing_audio_size_keeps_total_unknown(self):
         progress = engine.TransferProgress({"Video": {"filesize": 80}, "Audio": {"format_id": "251"}})
         result = progress.update("Video", {"downloaded_bytes": 40})
-        self.assertEqual(result, {"transfer_size": "40 B / unknown", "percent": ""})
+        self.assertEqual(result, {"transfer_size": "40 B / unknown", "percent": "", "downloaded_bytes": 40, "total_bytes": None})
 
     def test_windows_dns_failure_has_actionable_message(self):
         message = "Unable to download webpage: [Errno 11001] getaddrinfo failed"

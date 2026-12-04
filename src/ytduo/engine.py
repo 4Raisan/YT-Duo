@@ -195,7 +195,8 @@ class TransferProgress:
         total = sum(self.sizes.values()) if all(self.sizes.values()) else 0
         size = ("~" if self.estimated else "") + format_size(total) if total else "unknown"
         return {"percent": f"{min(100, 100 * done / total):.1f}%" if total else "",
-                "transfer_size": f"{format_size(done) if done else '0 B'} / {size}"}
+                "transfer_size": f"{format_size(done) if done else '0 B'} / {size}",
+                "downloaded_bytes": done, "total_bytes": total or None}
 
 
 def _make_hook(label, index, emit, should_stop=None, transfer=None):
