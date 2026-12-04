@@ -1,0 +1,1716 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+use eframe::egui::{self, Color32, RichText};
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+mod split_time;
+mod updater;
+use split_time::SplitClock;
+
+#[cfg(windows)]
+mod window_chrome;
+
+const THEMES: &str = include_str!("palettes.json");
+const ICON: &[u8] = include_bytes!("../../src/ytduo/assets/icon.png");
+
+fn color(palette: &Value, key: &str) -> Color32 {
+    let raw = palette[key].as_str().unwrap_or("#ffffff");
+    let rgb = u32::from_str_radix(raw.trim_start_matches('#'), 16).unwrap_or(0xffffff);
+    Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+fn project_root() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.ancestors()
+                .find(|root| root.join("src/ytduo/native_worker.py").is_file())
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(Path::to_path_buf))
+        })
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+}
+
+fn worker_command(root: &Path) -> Command {
+    let packaged = std::env::current_exe().ok().and_then(|path| {
+        path.parent()
+            .map(|folder| folder.join("worker/ytduo-worker.exe"))
+    });
+    let mut command = if let Some(worker) = packaged.filter(|path| path.is_file()) {
+        Command::new(worker)
+    } else {
+        let mut command = Command::new("py");
+        command
+            .args(["-3", "-u", "-m", "ytduo.native_worker"])
+            .current_dir(root)
+            .env("PYTHONPATH", root.join("src"));
+        command
+    };
+    command.env("PYTHONIOENCODING", "utf-8");
+    if std::env::var_os("YTDUO_HOME").is_none() {
+        command.env("YTDUO_HOME", root);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    command
+}
+
+struct Download {
+    controls: Sender<Value>,
+    events: Receiver<Value>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    Closed,
+    Options,
+    Terminal,
+}
+
+impl Panel {
+    fn toggle(&mut self, panel: Self) {
+        *self = if *self == panel { Self::Closed } else { panel };
+    }
+}
+
+struct Desktop {
+    root: PathBuf,
+    preferences: PathBuf,
+    prefs: Value,
+    themes: Value,
+    icon: Option<egui::TextureHandle>,
+    url: String,
+    output: String,
+    queue: Vec<String>,
+    log: String,
+    message: String,
+    progress: Option<f32>,
+    transfer: String,
+    speed: String,
+    updater: updater::Updater,
+    panel: Panel,
+    split: bool,
+    split_attempted: bool,
+    from: SplitClock,
+    to: SplitClock,
+    audio: bool,
+    automatic: bool,
+    selected: Option<usize>,
+    paused: bool,
+    confirm: Option<String>,
+    download: Option<Download>,
+    preview: Value,
+    preview_url: String,
+    preview_due: Option<Instant>,
+    preview_job: Option<Receiver<(String, Value)>>,
+    auto_url: Option<String>,
+    desired_height: f32,
+    queue_page: usize,
+}
+
+impl Desktop {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        #[cfg(windows)]
+        window_chrome::enable_caption_drag(cc);
+        let root = project_root();
+        let fallback = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join("Downloads")
+            .join("YT-Duo Downloads");
+        let state = std::env::var_os("YTDUO_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.clone());
+        let state = state.join(".ytduo");
+        let preferences = state.join("native-config.json");
+        let prefs: Value = [&preferences, &state.join("config.json")]
+            .iter()
+            .find_map(|file| serde_json::from_slice(&fs::read(file).ok()?).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let output = prefs["output_dir"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| fallback.to_string_lossy().into_owned());
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(windows) = std::env::var_os("WINDIR") {
+            let fonts_path = PathBuf::from(windows).join("Fonts");
+            if let Ok(font) = fs::read(fonts_path.join("segoeui.ttf")) {
+                fonts
+                    .font_data
+                    .insert("Segoe UI".into(), egui::FontData::from_owned(font).into());
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Proportional)
+                    .or_default()
+                    .insert(0, "Segoe UI".into());
+            }
+            if let Ok(font) = fs::read(fonts_path.join("Nirmala.ttc")) {
+                fonts
+                    .font_data
+                    .insert("Nirmala UI".into(), egui::FontData::from_owned(font).into());
+                for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                    fonts
+                        .families
+                        .entry(family)
+                        .or_default()
+                        .push("Nirmala UI".into());
+                }
+            }
+        }
+        cc.egui_ctx.set_fonts(fonts);
+        let icon = image::load_from_memory(ICON).ok().map(|image| {
+            let rgba = image.to_rgba8();
+            let color = egui::ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                rgba.as_raw(),
+            );
+            cc.egui_ctx
+                .load_texture("YT-Duo", color, Default::default())
+        });
+        Self {
+            updater: updater::Updater::new(&cc.egui_ctx, &root),
+            root,
+            preferences,
+            prefs,
+            themes: serde_json::from_str(THEMES).unwrap(),
+            icon,
+            url: String::new(),
+            output,
+            queue: vec![],
+            log: String::new(),
+            message: String::new(),
+            progress: None,
+            transfer: String::new(),
+            speed: String::new(),
+            panel: Panel::Closed,
+            split: false,
+            split_attempted: false,
+            from: SplitClock::new(0),
+            to: SplitClock::new(0),
+            audio: false,
+            automatic: false,
+            selected: None,
+            paused: false,
+            confirm: None,
+            download: None,
+            preview: Value::Null,
+            preview_url: String::new(),
+            preview_due: None,
+            preview_job: None,
+            auto_url: None,
+            desired_height: 0.0,
+            queue_page: 0,
+        }
+    }
+
+    fn reset_split_range(&mut self) {
+        self.from = SplitClock::new(0);
+        self.to = SplitClock::new(0);
+        self.split_attempted = false;
+    }
+
+    fn schedule_preview(&mut self, ctx: &egui::Context, pasted: bool) {
+        self.reset_split_range();
+        self.preview = Value::Null;
+        self.preview_due = None;
+        self.auto_url = None;
+        let mut links = self.url.split_whitespace();
+        let first = links.next().unwrap_or_default();
+        self.preview_url.clear();
+        if first.is_empty() {
+            return;
+        }
+        if links.next().is_some() {
+            self.preview =
+                json!({"status":"unverified","message":"Multiple links · add them to the queue"});
+            return;
+        }
+        if !url::Url::parse(first).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+        }) {
+            self.preview = json!({"status":"invalid","message":"Invalid link"});
+            return;
+        }
+        self.preview_url = first.to_owned();
+        if pasted && self.automatic {
+            self.auto_url = Some(self.preview_url.clone());
+        }
+        self.preview = json!({"status":"scanning","message":"Scanning…"});
+        self.preview_due = Some(Instant::now() + Duration::from_millis(300));
+        ctx.request_repaint_after(Duration::from_millis(300));
+    }
+
+    fn preview_tick(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.preview_job {
+            match job.try_recv() {
+                Ok((url, result)) => {
+                    self.preview_job = None;
+                    if url == self.preview_url && self.preview_due.is_none() {
+                        self.preview = result;
+                        let ready = if self.audio {
+                            self.preview["audio"].as_bool().unwrap_or(false)
+                        } else {
+                            self.available_heights()
+                                .is_some_and(|heights| !heights.is_empty())
+                        };
+                        if ready
+                            && self.automatic
+                            && self.auto_url.take().as_deref() == Some(url.as_str())
+                            && self.download.is_none()
+                        {
+                            self.start(ctx, vec![url], false);
+                            if self.download.is_some() && !self.split {
+                                self.url.clear();
+                                self.schedule_preview(ctx, false);
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.preview_job = None;
+                    self.preview =
+                        json!({"status":"unverified","message":"Could not verify this link"});
+                }
+            }
+        }
+        let Some(due) = self.preview_due else { return };
+        if let Some(delay) = due.checked_duration_since(Instant::now()) {
+            ctx.request_repaint_after(delay);
+            return;
+        }
+        self.preview_due = None;
+        let url = self.preview_url.clone();
+        let request = json!({"url":url,"browser":self.prefs["cookies_from_browser"]});
+        let root = self.root.clone();
+        let ctx = ctx.clone();
+        let (send, receive) = mpsc::channel();
+        self.preview_job = Some(receive);
+        thread::spawn(move || {
+            let result = (|| -> Option<Value> {
+                let mut child = worker_command(&root)
+                    .arg("--preview")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()?;
+                if let Some(mut input) = child.stdin.take() {
+                    let _ = writeln!(input, "{request}");
+                }
+                let output = child.wait_with_output().ok()?;
+                if !output.status.success() {
+                    return None;
+                }
+                serde_json::from_slice(&output.stdout).ok()
+            })();
+            let fallback = || json!({"status":"unverified","message":"Could not verify this link"});
+            let _ = send.send((url, result.unwrap_or_else(fallback)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn available_heights(&self) -> Option<&Vec<Value>> {
+        self.preview["heights"][self.prefs["mode"].as_str().unwrap_or("best")].as_array()
+    }
+
+    fn link_feedback(&self) -> (String, &str) {
+        match self.preview["status"].as_str() {
+            Some("ready") if self.audio => {
+                if self.preview["audio"] == true {
+                    ("Audio available".into(), "success")
+                } else {
+                    ("No playable audio".into(), "danger")
+                }
+            }
+            Some("ready") => {
+                let counts = self.available_heights().map_or(0, |heights| heights.len());
+                if counts > 0 {
+                    let resolutions = self
+                        .available_heights()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_i64)
+                        .map(|height| format!("{height}p"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let audio = if self.preview["audio"] == true {
+                        " · Audio available"
+                    } else {
+                        ""
+                    };
+                    (
+                        format!("{counts} video resolutions · {resolutions}{audio}"),
+                        "success",
+                    )
+                } else {
+                    ("No playable video for this format".into(), "danger")
+                }
+            }
+            Some(status) => (
+                self.preview["message"]
+                    .as_str()
+                    .unwrap_or("Could not verify")
+                    .to_owned(),
+                match status {
+                    "invalid" => "danger",
+                    "scanning" => "text_dim",
+                    _ => "warning",
+                },
+            ),
+            None => (String::new(), "text_faint"),
+        }
+    }
+
+    fn links(&self) -> Vec<String> {
+        self.url
+            .split_whitespace()
+            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn save(&mut self) -> std::io::Result<()> {
+        self.prefs["output_dir"] = json!(self.output);
+        let bytes = serde_json::to_vec_pretty(&self.prefs)?;
+        if let Some(folder) = self.preferences.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        fs::write(&self.preferences, bytes)
+    }
+
+    fn send(&mut self, value: Value) {
+        if let Some(job) = &self.download {
+            let _ = job.controls.send(value);
+        }
+    }
+
+    fn start(&mut self, ctx: &egui::Context, urls: Vec<String>, numbered: bool) {
+        if urls.is_empty()
+            || self.download.is_some()
+            || self.updater.installing
+            || self.output.trim().is_empty()
+        {
+            return;
+        }
+        if self.split && self.from.range_error(&self.to).is_some() {
+            self.split_attempted = true;
+            return;
+        }
+        if let Err(error) = self.save() {
+            self.message = format!("Could not save preferences. {error}");
+            return;
+        }
+        let settings = json!({
+            "output_dir": self.output, "mode": if self.audio {"best"} else {self.prefs["mode"].as_str().unwrap_or("best")},
+            "max_height": self.prefs["max_height"], "media_type": if self.audio {"audio"} else {"video"},
+            "audio_format": self.prefs["audio_format"].as_str().unwrap_or("original"),
+            "audio_bitrate": self.prefs["audio_bitrate"], "use_archive": self.prefs["use_archive"].as_bool().unwrap_or(true),
+            "cookies_from_browser": self.prefs["cookies_from_browser"], "numbered": numbered,
+            "cookie_fallback": self.prefs["cookie_fallback"].as_str().unwrap_or("brave,chrome")
+                .split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>(),
+            "split_start": self.split.then(|| self.from.timestamp()), "split_end": self.split.then(|| self.to.timestamp())
+        });
+        self.download = Some(start_worker(
+            self.root.clone(),
+            ctx.clone(),
+            json!({"urls": urls, "settings": settings}),
+        ));
+        self.paused = false;
+        self.panel = Panel::Terminal;
+        self.progress = Some(0.0);
+        self.transfer.clear();
+        self.speed.clear();
+        self.message = "Preparing…".into();
+    }
+
+    fn note(&mut self, message: &str) {
+        let message = message.trim();
+        if message.is_empty() || self.log.lines().last() == Some(message) {
+            return;
+        }
+        self.log.push_str(message);
+        self.log.push('\n');
+        if self.log.len() > 64_000 {
+            let start = (self.log.len() - 48_000..self.log.len())
+                .find(|index| self.log.is_char_boundary(*index))
+                .unwrap();
+            let boundary = self.log[start..]
+                .find('\n')
+                .map_or(start, |offset| start + offset + 1);
+            self.log.drain(..boundary);
+        }
+    }
+
+    fn events(&mut self) {
+        let events: Vec<_> = self
+            .download
+            .as_ref()
+            .map(|job| job.events.try_iter().collect())
+            .unwrap_or_default();
+        for event in events {
+            let d = &event["data"];
+            match event["event"].as_str().unwrap_or_default() {
+                "item_start" => {
+                    self.progress = Some(0.0);
+                    self.transfer.clear();
+                    self.speed.clear();
+                }
+                "probe" => {
+                    if let Some(title) = d["title"].as_str() {
+                        self.note(title);
+                    }
+                }
+                "progress" => {
+                    self.progress = Some(
+                        d["percent"]
+                            .as_str()
+                            .unwrap_or("")
+                            .trim_end_matches('%')
+                            .parse::<f32>()
+                            .unwrap_or_default()
+                            / 100.0,
+                    );
+                    self.transfer = transfer_details(d);
+                    self.speed = d["speed"].as_str().unwrap_or_default().trim().to_owned();
+                    self.message = if self.paused {
+                        "Paused"
+                    } else {
+                        "Downloading…"
+                    }
+                    .into();
+                }
+                "warning" => self.note(d["message"].as_str().unwrap_or("")),
+                "item_failed" => {
+                    self.note(&format!(
+                        "Failed · {}",
+                        d["reason"].as_str().unwrap_or("Download failed.")
+                    ));
+                    if let Some(url) = d["url"]
+                        .as_str()
+                        .filter(|url| !self.queue.iter().any(|item| item == *url))
+                    {
+                        self.queue.push(url.to_owned());
+                    }
+                }
+                "item_ok" => {
+                    if let Some(path) = d["report"]["path"].as_str() {
+                        self.note(&format!("Saved {path}"));
+                        if self.prefs["open_after_download"].as_bool().unwrap_or(false) {
+                            if let Some(parent) = Path::new(path).parent() {
+                                let _ = Command::new("explorer.exe").arg(parent).spawn();
+                            }
+                        }
+                    }
+                }
+                "browser_retry" => self.note(&format!(
+                    "Trying {} cookies…",
+                    d["browser"].as_str().unwrap_or_default()
+                )),
+                "confirm_redownload" => self.confirm = d["url"].as_str().map(str::to_owned),
+                "batch_done" => {
+                    let label = if d["cancelled"].as_bool().unwrap_or(false) {
+                        "Stopped"
+                    } else {
+                        "Done"
+                    };
+                    self.message = format!(
+                        "{label} · {} downloaded · {} failed",
+                        d["completed"], d["failed"]
+                    );
+                }
+                "worker_error" => {
+                    self.progress = None;
+                    self.transfer.clear();
+                    self.speed.clear();
+                    self.message = d["reason"]
+                        .as_str()
+                        .unwrap_or("Download failed.")
+                        .to_owned();
+                    let message = self.message.clone();
+                    self.note(&message);
+                }
+                "exit" => {
+                    self.confirm = None;
+                    self.download = None;
+                    self.progress = None;
+                    if !d["success"].as_bool().unwrap_or(false) {
+                        self.message = d["reason"]
+                            .as_str()
+                            .unwrap_or("Download engine stopped unexpectedly.")
+                            .to_owned();
+                        let message = self.message.clone();
+                        self.note(&message);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn start_worker(root: PathBuf, ctx: egui::Context, request: Value) -> Download {
+    let (controls, commands) = mpsc::channel::<Value>();
+    let (events, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let emit = |event| {
+            let _ = events.send(event);
+            ctx.request_repaint();
+        };
+        let failure = |reason: String| {
+            emit(json!({"event":"worker_error","data":{"reason":reason}}));
+        };
+        let packaged_worker = std::env::current_exe().ok().is_some_and(|exe| {
+            exe.with_file_name("worker")
+                .join("ytduo-worker.exe")
+                .is_file()
+        });
+        if !packaged_worker && !root.join("src/ytduo/native_worker.py").is_file() {
+            failure(
+                "Download worker is missing. Extract the full portable ZIP before opening YT-Duo."
+                    .into(),
+            );
+            emit(json!({"event":"exit","data":{"success":true}}));
+            return;
+        }
+        let worker = worker_command(&root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut worker = match worker {
+            Ok(worker) => worker,
+            Err(error) => {
+                failure(format!("Could not start download engine. {error}"));
+                emit(json!({"event":"exit","data":{"success":true}}));
+                return;
+            }
+        };
+        let mut input = worker.stdin.take().unwrap();
+        let stdout = worker.stdout.take().unwrap();
+        let stderr = worker.stderr.take().unwrap();
+        let errors = thread::spawn(move || {
+            BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|line| concise_diagnostic(&line))
+                .last()
+        });
+        let write_events = events.clone();
+        let write_ctx = ctx.clone();
+        thread::spawn(move || {
+            if let Err(error) = writeln!(input, "{request}").and_then(|()| input.flush()) {
+                let _ = write_events.send(json!({"event":"worker_error","data":{
+                    "reason":format!("Could not send the download request. {error}")
+                }}));
+                write_ctx.request_repaint();
+                return;
+            }
+            for command in commands {
+                if writeln!(input, "{command}")
+                    .and_then(|()| input.flush())
+                    .is_err()
+                {
+                    break;
+                }
+                if command["action"] == "stop" {
+                    break;
+                }
+            }
+        });
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                emit(event);
+            }
+        }
+        let status = worker.wait();
+        let diagnostic = errors.join().ok().flatten();
+        emit(json!({"event":"exit","data":{
+            "success":status.is_ok_and(|s| s.success()), "reason":diagnostic
+        }}));
+    });
+    Download {
+        controls,
+        events: receive,
+    }
+}
+
+fn size_text(bytes: u64) -> String {
+    let mut size = bytes as f64;
+    for unit in ["B", "KB", "MB", "GB", "TB"] {
+        if size < 1024.0 || unit == "TB" {
+            return if unit == "B" {
+                format!("{size:.0} B")
+            } else {
+                format!("{size:.1} {unit}")
+            };
+        }
+        size /= 1024.0;
+    }
+    unreachable!()
+}
+
+fn transfer_details(data: &Value) -> String {
+    let mut fields = Vec::new();
+    if let Some(done) = data["downloaded_bytes"].as_u64() {
+        if let Some(total) = data["total_bytes"].as_u64() {
+            let approximation = if data["transfer_size"]
+                .as_str()
+                .is_some_and(|size| size.contains('~'))
+            {
+                "~"
+            } else {
+                ""
+            };
+            fields.push(format!(
+                "{approximation}{} left",
+                size_text(total.saturating_sub(done))
+            ));
+        }
+        fields.push(format!("{} downloaded", size_text(done)));
+    } else if let Some(size) = data["transfer_size"]
+        .as_str()
+        .filter(|size| !size.is_empty())
+    {
+        fields.push(size.to_owned());
+    }
+    if let Some(eta) = data["eta"].as_str().filter(|eta| !eta.trim().is_empty()) {
+        fields.push(format!("ETA {eta}"));
+    }
+    fields.join("   ·   ")
+}
+
+fn draw_download_progress(
+    ui: &mut egui::Ui,
+    progress: f32,
+    status: &str,
+    details: &str,
+    speed: &str,
+    palette: &Value,
+) -> egui::Rect {
+    // A progress row must never inherit the viewport's remaining height.
+    let (row, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 43.0), egui::Sense::hover());
+    let left = (row.width() * 0.22).clamp(98.0, 145.0);
+    let bar = egui::Rect::from_min_max(
+        row.min + egui::vec2(left, 22.0),
+        row.max - egui::vec2(0.0, 2.0),
+    );
+    let status_rect = egui::Rect::from_min_max(
+        egui::pos2(row.left(), bar.top()),
+        egui::pos2(bar.left() - 8.0, bar.bottom()),
+    );
+    let detail_rect = egui::Rect::from_min_max(
+        egui::pos2(bar.left(), row.top()),
+        egui::pos2(bar.right(), bar.top() - 3.0),
+    );
+    ui.put(
+        status_rect,
+        egui::Label::new(RichText::new(status).strong())
+            .truncate()
+            .halign(egui::Align::Min),
+    );
+    ui.put(
+        detail_rect,
+        egui::Label::new(
+            RichText::new(details)
+                .size(12.0)
+                .color(color(palette, "text_dim")),
+        )
+        .truncate()
+        .halign(egui::Align::Max),
+    );
+    let progress = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ui.put(
+        bar,
+        egui::ProgressBar::new(progress)
+            .desired_width(bar.width())
+            .desired_height(bar.height())
+            .fill(color(palette, "accent")),
+    );
+    if !speed.is_empty() {
+        let right = bar.right_center() - egui::vec2(7.0, 0.0);
+        let filled = bar.left() + bar.width() * progress;
+        ui.painter().text(
+            right,
+            egui::Align2::RIGHT_CENTER,
+            speed,
+            egui::FontId::proportional(11.0),
+            color(
+                palette,
+                if right.x < filled {
+                    "accent_text"
+                } else {
+                    "text"
+                },
+            ),
+        );
+    }
+    row
+}
+
+fn paint_grip(ui: &egui::Ui, center: egui::Pos2, palette: &Value) {
+    ui.painter().line_segment(
+        [
+            center - egui::vec2(12.0, 0.0),
+            center + egui::vec2(12.0, 0.0),
+        ],
+        egui::Stroke::new(1.4, color(palette, "text_faint").gamma_multiply(0.55)),
+    );
+}
+
+fn concise_diagnostic(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.starts_with("[PYI-")
+        || line.starts_with("Traceback")
+        || line.starts_with("File ")
+        || line.starts_with('^')
+        || line.is_empty()
+    {
+        return None;
+    }
+    if let Some((kind, detail)) = line.split_once(": ") {
+        if kind.ends_with("Error") || kind.eq_ignore_ascii_case("error") {
+            let detail = detail.trim_start_matches("ERROR: ").trim();
+            return (!detail.is_empty()).then(|| detail.chars().take(240).collect());
+        }
+    }
+    None
+}
+
+fn pill(ui: &mut egui::Ui, text: &str, selected: bool, palette: &Value) -> egui::Response {
+    let ink = color(palette, if selected { "accent" } else { "text" });
+    let fill = color(
+        palette,
+        if selected {
+            "surface_hi"
+        } else {
+            "surface_alt"
+        },
+    );
+    ui.add(
+        egui::Button::new(RichText::new(text).color(ink).strong())
+            .fill(fill)
+            .stroke(egui::Stroke::new(
+                1.0,
+                color(palette, if selected { "accent" } else { "border" }),
+            ))
+            .corner_radius(6)
+            .min_size(egui::vec2(54.0, 28.0)),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Triangle {
+    Up,
+    Down,
+    Right,
+}
+
+fn paint_triangle(ui: &egui::Ui, center: egui::Pos2, direction: Triangle, ink: Color32) {
+    let points = match direction {
+        Triangle::Up => [(-3.6, 2.1), (3.6, 2.1), (0.0, -2.6)],
+        Triangle::Down => [(-3.6, -2.1), (3.6, -2.1), (0.0, 2.6)],
+        Triangle::Right => [(-2.1, -3.6), (-2.1, 3.6), (2.6, 0.0)],
+    };
+    ui.painter().add(egui::Shape::convex_polygon(
+        points
+            .into_iter()
+            .map(|(x, y)| center + egui::vec2(x, y))
+            .collect(),
+        ink,
+        egui::Stroke::NONE,
+    ));
+}
+
+fn disclosure(
+    ui: &mut egui::Ui,
+    title: &str,
+    direction: Triangle,
+    palette: &Value,
+) -> egui::Response {
+    let button = pill(ui, &format!("{title}    "), false, palette);
+    paint_triangle(
+        ui,
+        egui::pos2(button.rect.right() - 9.0, button.rect.center().y),
+        direction,
+        color(palette, "text"),
+    );
+    button
+}
+
+fn primary(ui: &mut egui::Ui, text: &str, palette: &Value, width: f32) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(text)
+                .color(color(palette, "accent_text"))
+                .strong(),
+        )
+        .fill(color(palette, "accent"))
+        .corner_radius(6)
+        .min_size(egui::vec2(width, 34.0)),
+    )
+}
+
+fn label(ui: &mut egui::Ui, text: &str, palette: &Value) {
+    ui.add_sized(
+        [74.0, 26.0],
+        egui::Label::new(RichText::new(text).color(color(palette, "text_dim")))
+            .halign(egui::Align::Min),
+    );
+}
+
+impl eframe::App for Desktop {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = root.ctx().clone();
+        self.events();
+        if let Some(result) = self.updater.poll() {
+            match result {
+                Ok(path) => match self
+                    .save()
+                    .and_then(|()| updater::launch_verified_setup(&path))
+                {
+                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Err(error) => self.message = format!("Could not start the installer. {error}"),
+                },
+                Err(error) => self.message = error,
+            }
+        }
+        self.preview_tick(&ctx);
+        let name = self.prefs["theme"].as_str().unwrap_or("dark");
+        let palette = self.themes["palettes"]
+            .get(name)
+            .unwrap_or(&self.themes["palettes"]["dark"])
+            .clone();
+        let mut visuals = if name == "light" {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        };
+        visuals.override_text_color = Some(color(&palette, "text"));
+        visuals.window_fill = color(&palette, "surface");
+        visuals.panel_fill = color(&palette, "bg");
+        visuals.extreme_bg_color = color(&palette, "surface_alt");
+        visuals.selection.bg_fill = color(&palette, "accent");
+        visuals.widgets.inactive.bg_fill = color(&palette, "surface_alt");
+        visuals.widgets.hovered.bg_fill = color(&palette, "surface_hi");
+        ctx.set_visuals(visuals);
+        let scale = self.prefs["font_scale"].as_f64().unwrap_or(100.0) as f32 / 100.0;
+        ctx.set_zoom_factor(scale.clamp(0.9, 1.25));
+        let active = self.download.is_some();
+        root.painter()
+            .rect_filled(root.max_rect(), 10.0, color(&palette, "bg"));
+        root.spacing_mut().item_spacing = egui::vec2(8.0, 9.0);
+
+        let layout = egui::Frame::new()
+            .corner_radius(10)
+            .fill(color(&palette, "bg"))
+            .inner_margin(egui::Margin {
+                left: 22,
+                right: 22,
+                top: 18,
+                bottom: 18,
+            })
+            .stroke(egui::Stroke::new(1.0, color(&palette, "accent")))
+            .show(root, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 9.0);
+                // Keep unchecked boxes legible in both light and dark palettes.
+                let widgets = &mut ui.visuals_mut().widgets;
+                for state in [
+                    &mut widgets.inactive,
+                    &mut widgets.hovered,
+                    &mut widgets.active,
+                ] {
+                    state.bg_stroke = egui::Stroke::new(1.0, color(&palette, "text_dim"));
+                    state.fg_stroke = egui::Stroke::new(1.4, color(&palette, "text"));
+                }
+                ui.horizontal(|ui| {
+                    if let Some(icon) = &self.icon {
+                        let (slot, _) =
+                            ui.allocate_exact_size(egui::vec2(30.0, 32.0), egui::Sense::hover());
+                        ui.painter().image(
+                            icon.id(),
+                            egui::Rect::from_center_size(
+                                slot.center() + egui::vec2(0.0, 4.0),
+                                egui::vec2(30.0, 30.0),
+                            ),
+                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                    let title = ui.add(
+                        egui::Label::new(RichText::new("YT-Duo").size(29.0).strong())
+                            .sense(egui::Sense::drag()),
+                    );
+                    if title.is_pointer_button_down_on()
+                        && ctx.input(|i| i.pointer.primary_pressed())
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("×").clicked() && !active {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if ui.button("−").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        let themes = pill(ui, "Themes    ", false, &palette);
+                        let popup = egui::Popup::menu(&themes);
+                        paint_triangle(
+                            ui,
+                            egui::pos2(themes.rect.right() - 9.0, themes.rect.center().y),
+                            if popup.is_open() {
+                                Triangle::Up
+                            } else {
+                                Triangle::Down
+                            },
+                            color(&palette, "text"),
+                        );
+                        popup.show(|ui| {
+                            for theme in [
+                                "dark", "light", "midnight", "green", "orange", "pink", "yellow",
+                                "contrast",
+                            ] {
+                                let title = self.themes["labels"][theme].as_str().unwrap_or(theme);
+                                if ui
+                                    .selectable_label(
+                                        self.prefs["theme"].as_str().unwrap_or("dark") == theme,
+                                        title,
+                                    )
+                                    .clicked()
+                                {
+                                    self.prefs["theme"] = json!(theme);
+                                    let _ = self.save();
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if disclosure(
+                            ui,
+                            "Options",
+                            if self.panel == Panel::Options {
+                                Triangle::Up
+                            } else {
+                                Triangle::Down
+                            },
+                            &palette,
+                        )
+                        .clicked()
+                        {
+                            self.panel.toggle(Panel::Options);
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new("Download YouTube videos in the best available quality.")
+                        .color(color(&palette, "text_dim"))
+                        .size(15.0),
+                );
+
+                ui.scope(|ui| {
+                    let mut start = false;
+                    ui.horizontal(|ui| {
+                        let edit_width = (ui.available_width() - 238.0).max(100.0);
+                        egui::Frame::new()
+                            .fill(color(&palette, "surface_alt"))
+                            .stroke(egui::Stroke::new(1.0, color(&palette, "border")))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(7, 1))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (feedback, status_ink) = self.link_feedback();
+                                    if self.preview["status"] == "scanning" {
+                                        ui.add_sized(
+                                            [18.0, 30.0],
+                                            egui::Spinner::new()
+                                                .size(16.0)
+                                                .color(color(&palette, "accent")),
+                                        )
+                                        .on_hover_text("Scanning link…");
+                                    } else {
+                                        let (dot, status) = ui.allocate_exact_size(
+                                            egui::vec2(18.0, 30.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        if !feedback.is_empty() {
+                                            status.on_hover_text(feedback);
+                                        }
+                                        let marker = egui::Rect::from_center_size(
+                                            dot.center(),
+                                            egui::vec2(5.0, 15.0),
+                                        );
+                                        ui.painter().rect_filled(
+                                            marker,
+                                            2,
+                                            color(&palette, status_ink),
+                                        );
+                                    }
+                                    let edit = ui.add_sized(
+                                        [edit_width, 30.0],
+                                        egui::TextEdit::singleline(&mut self.url)
+                                            .frame(egui::Frame::NONE)
+                                            .vertical_align(egui::Align::Center)
+                                            .hint_text("Paste a YouTube link…"),
+                                    );
+                                    if edit.changed() {
+                                        let pasted = ui.input(|i| {
+                                            i.events
+                                                .iter()
+                                                .any(|event| matches!(event, egui::Event::Paste(_)))
+                                        });
+                                        self.schedule_preview(&ctx, pasted);
+                                    }
+                                    if self.url.is_empty() {
+                                        ui.allocate_space(egui::vec2(17.0, 17.0));
+                                    } else {
+                                        if ui
+                                            .small_button("×")
+                                            .on_hover_text("Clear link")
+                                            .clicked()
+                                        {
+                                            self.url.clear();
+                                            self.schedule_preview(&ctx, false);
+                                        }
+                                    }
+                                    start |= edit.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                });
+                            });
+                        start |= primary(ui, "Download", &palette, 86.0).clicked();
+                        if pill(ui, "+ Queue", false, &palette).clicked() {
+                            let urls = self.links();
+                            if active && !urls.is_empty() {
+                                self.send(json!({"action":"add","urls":urls}));
+                            }
+                            self.queue.extend(urls);
+                            self.url.clear();
+                            self.schedule_preview(&ctx, false);
+                        }
+                    });
+                    if start {
+                        let urls = self.links();
+                        if active && !urls.is_empty() {
+                            self.send(json!({"action":"add","urls":urls}));
+                            self.queue.extend(urls);
+                            self.url.clear();
+                            self.schedule_preview(&ctx, false);
+                        } else if !urls.is_empty() {
+                            self.start(&ctx, urls, false);
+                            if self.download.is_some() && !self.split {
+                                self.url.clear();
+                                self.schedule_preview(&ctx, false);
+                            }
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        label(ui, "Download", &palette);
+                        if pill(ui, "Video", !self.audio, &palette).clicked() {
+                            self.audio = false;
+                        }
+                        if pill(ui, "Music", self.audio, &palette).clicked() {
+                            self.audio = true;
+                        }
+                        ui.checkbox(&mut self.automatic, "Auto download");
+                        if ui.checkbox(&mut self.split, "Split").changed() && self.split {
+                            self.reset_split_range();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        label(ui, "Quality", &palette);
+                        if self.audio {
+                            for (name, value) in [
+                                ("Best", None),
+                                ("128 kbps", Some(128)),
+                                ("192 kbps", Some(192)),
+                                ("256 kbps", Some(256)),
+                                ("320 kbps", Some(320)),
+                            ] {
+                                let selected = self.prefs["audio_bitrate"].as_i64() == value;
+                                if pill(ui, &name, selected, &palette).clicked() {
+                                    self.prefs["audio_bitrate"] = json!(value);
+                                    if value.is_some() {
+                                        self.prefs["audio_format"] = json!("mp3");
+                                    }
+                                }
+                            }
+                        } else {
+                            let displayed = [2160, 1440, 1080, 720, 480, 360];
+                            let extra: Vec<i64> = self
+                                .available_heights()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_i64)
+                                .filter(|height| !displayed.contains(height))
+                                .collect();
+                            let choices = std::iter::once((String::from("Best"), None)).chain(
+                                displayed
+                                    .into_iter()
+                                    .map(|height| (format!("{height}p"), Some(height))),
+                            );
+                            for (name, value) in choices {
+                                let selected = self.prefs["max_height"].as_i64() == value;
+                                let offered = value.is_some_and(|height| {
+                                    self.available_heights().is_some_and(|heights| {
+                                        heights.iter().any(|item| item.as_i64() == Some(height))
+                                    })
+                                });
+                                let response = if offered && !selected {
+                                    ui.add(
+                                        egui::Button::new(
+                                            RichText::new(&name)
+                                                .color(color(&palette, "success"))
+                                                .strong(),
+                                        )
+                                        .fill(color(&palette, "surface_alt"))
+                                        .corner_radius(6)
+                                        .stroke(egui::Stroke::new(1.0, color(&palette, "success")))
+                                        .min_size(egui::vec2(54.0, 28.0)),
+                                    )
+                                } else {
+                                    pill(ui, &name, selected, &palette)
+                                };
+                                if response.clicked() {
+                                    self.prefs["max_height"] = json!(value);
+                                }
+                            }
+                            if !extra.is_empty() {
+                                let selected = self.prefs["max_height"].as_i64();
+                                let title = selected
+                                    .filter(|height| extra.contains(height))
+                                    .map_or_else(|| "…".into(), |height| format!("{height}p …"));
+                                let more = pill(
+                                    ui,
+                                    &title,
+                                    selected.is_some_and(|height| extra.contains(&height)),
+                                    &palette,
+                                )
+                                .on_hover_text("More available resolutions");
+                                egui::Popup::menu(&more).show(|ui| {
+                                    for height in extra {
+                                        if ui
+                                            .selectable_label(
+                                                selected == Some(height),
+                                                format!("{height}p"),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.prefs["max_height"] = json!(height);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        label(ui, "Format", &palette);
+                        if self.audio {
+                            for (name, key) in [("Original", "original"), ("MP3", "mp3")] {
+                                if pill(
+                                    ui,
+                                    name,
+                                    self.prefs["audio_format"].as_str().unwrap_or("original")
+                                        == key,
+                                    &palette,
+                                )
+                                .clicked()
+                                {
+                                    self.prefs["audio_format"] = json!(key);
+                                    if key == "original" {
+                                        self.prefs["audio_bitrate"] = Value::Null;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (name, key) in [
+                                ("Best quality", "best"),
+                                ("Smaller file", "efficient"),
+                                ("Most compatible", "compat"),
+                            ] {
+                                if pill(
+                                    ui,
+                                    name,
+                                    self.prefs["mode"].as_str().unwrap_or("best") == key,
+                                    &palette,
+                                )
+                                .clicked()
+                                {
+                                    self.prefs["mode"] = json!(key);
+                                }
+                            }
+                            let detail = match self.prefs["mode"].as_str().unwrap_or("best") {
+                                "efficient" => "Same resolution, AV1 where offered",
+                                "compat" => "H.264 + AAC (MP4)",
+                                _ => "Highest resolution available (MKV)",
+                            };
+                            ui.label(
+                                RichText::new(detail)
+                                    .color(color(&palette, "text_dim"))
+                                    .size(12.0),
+                            );
+                        }
+                    });
+                    if self.split {
+                        ui.horizontal(|ui| {
+                            let surface = color(&palette, "surface_alt");
+                            let border = color(&palette, "border");
+                            label(ui, "From", &palette);
+                            if self.from.draw(ui, "From", surface, border) {
+                                self.to.follow_from(&self.from);
+                                self.split_attempted = false;
+                            }
+                            ui.label(RichText::new("To").color(color(&palette, "text_dim")));
+                            if self.to.draw(ui, "To", surface, border) {
+                                self.split_attempted = false;
+                            }
+                            let both_zero =
+                                self.from.seconds() == Some(0) && self.to.seconds() == Some(0);
+                            let error = if !both_zero || self.split_attempted {
+                                self.from.range_error(&self.to)
+                            } else {
+                                None
+                            };
+                            ui.label(
+                                RichText::new(error.unwrap_or("HH:MM:SS · replay only")).color(
+                                    color(
+                                        &palette,
+                                        if error.is_some() {
+                                            "danger"
+                                        } else {
+                                            "text_faint"
+                                        },
+                                    ),
+                                ),
+                            );
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        label(ui, "Save to", &palette);
+                        let path_width = (ui.available_width() - 142.0).max(20.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(path_width, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_width(path_width);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&self.output)
+                                            .color(color(&palette, "text_dim")),
+                                    )
+                                    .halign(egui::Align::Min)
+                                    .truncate(),
+                                )
+                                .on_hover_text(&self.output);
+                            },
+                        );
+                        if pill(ui, "Open", false, &palette).clicked() {
+                            let _ = Command::new("explorer.exe").arg(&self.output).spawn();
+                        }
+                        if pill(ui, "Browse", false, &palette).clicked() {
+                            if let Some(folder) = rfd::FileDialog::new()
+                                .set_directory(&self.output)
+                                .pick_folder()
+                            {
+                                self.output = folder.to_string_lossy().into_owned();
+                                let _ = self.save();
+                            }
+                        }
+                    });
+
+                    if let Some(progress) = self.progress {
+                        draw_download_progress(
+                            ui,
+                            progress,
+                            &self.message,
+                            &self.transfer,
+                            &self.speed,
+                            &palette,
+                        );
+                    }
+
+                    if self.panel == Panel::Options {
+                        egui::Frame::new()
+                            .fill(color(&palette, "surface"))
+                            .inner_margin(12)
+                            .corner_radius(6)
+                            .stroke(egui::Stroke::new(1.0, color(&palette, "border")))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                let mut archive =
+                                    self.prefs["use_archive"].as_bool().unwrap_or(true);
+                                let mut open =
+                                    self.prefs["open_after_download"].as_bool().unwrap_or(false);
+                                let mut top =
+                                    self.prefs["always_on_top"].as_bool().unwrap_or(false);
+                                let mut scale = self.prefs["font_scale"].as_i64().unwrap_or(100);
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut top, "Always on top").changed() {
+                                        self.prefs["always_on_top"] = json!(top);
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                                            if top {
+                                                egui::WindowLevel::AlwaysOnTop
+                                            } else {
+                                                egui::WindowLevel::Normal
+                                            },
+                                        ));
+                                    }
+                                    ui.checkbox(&mut open, "Open folder after downloads");
+                                    egui::ComboBox::from_id_salt("font-scale")
+                                        .selected_text(format!("{scale}%"))
+                                        .show_ui(ui, |ui| {
+                                            for value in [90, 100, 110, 125] {
+                                                ui.selectable_value(
+                                                    &mut scale,
+                                                    value,
+                                                    format!("{value}%"),
+                                                );
+                                            }
+                                        });
+                                });
+                                ui.checkbox(&mut archive, "Skip already downloaded items");
+                                self.prefs["use_archive"] = json!(archive);
+                                self.prefs["open_after_download"] = json!(open);
+                                self.prefs["font_scale"] = json!(scale);
+
+                                ui.label(RichText::new("Queue").strong());
+                                let pages = self.queue.len().div_ceil(3).max(1);
+                                self.queue_page = self.queue_page.min(pages - 1);
+                                ui.indent("queue-items", |ui| {
+                                    for (index, url) in self
+                                        .queue
+                                        .iter()
+                                        .enumerate()
+                                        .skip(self.queue_page * 3)
+                                        .take(3)
+                                    {
+                                        if ui
+                                            .add(
+                                                egui::Button::selectable(
+                                                    self.selected == Some(index),
+                                                    format!("{}. {url}", index + 1),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.selected = Some(index);
+                                        }
+                                    }
+                                });
+                                if pages > 1 {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                self.queue_page > 0,
+                                                egui::Button::new("Previous"),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.queue_page -= 1;
+                                        }
+                                        ui.label(format!("{} / {pages}", self.queue_page + 1));
+                                        if ui
+                                            .add_enabled(
+                                                self.queue_page + 1 < pages,
+                                                egui::Button::new("Next"),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.queue_page += 1;
+                                        }
+                                    });
+                                }
+                                ui.add_enabled_ui(!active, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Remove selected").clicked() {
+                                            if let Some(index) = self
+                                                .selected
+                                                .take()
+                                                .filter(|index| *index < self.queue.len())
+                                            {
+                                                self.queue.remove(index);
+                                            }
+                                        }
+                                        if ui.button("Clear").clicked() {
+                                            self.queue.clear();
+                                            self.selected = None;
+                                        }
+                                    });
+                                });
+                            });
+                    }
+
+                    ui.horizontal(|ui| {
+                        if disclosure(
+                            ui,
+                            "Terminal",
+                            if self.panel == Panel::Terminal {
+                                Triangle::Down
+                            } else {
+                                Triangle::Right
+                            },
+                            &palette,
+                        )
+                        .clicked()
+                        {
+                            self.panel.toggle(Panel::Terminal);
+                        }
+                        if self.progress.is_none() && !self.message.is_empty() {
+                            let width = (ui.available_width() - 180.0).max(20.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(width, 28.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_width(width);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&self.message)
+                                                .color(color(&palette, "text_dim")),
+                                        )
+                                        .halign(egui::Align::Min)
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&self.message);
+                                },
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_enabled_ui(!active && !self.queue.is_empty(), |ui| {
+                                if primary(ui, "Start queue", &palette, 94.0).clicked() {
+                                    self.start(&ctx, self.queue.clone(), true);
+                                }
+                            });
+                            ui.label(format!("{} queued", self.queue.len()));
+                        });
+                    });
+                    if self.panel == Panel::Terminal {
+                        egui::Frame::new()
+                            .fill(color(&palette, "surface"))
+                            .inner_margin(10)
+                            .stroke(egui::Stroke::new(1.0, color(&palette, "border")))
+                            .show(ui, |ui| {
+                                ui.set_min_size(egui::vec2(ui.available_width(), 86.0));
+                                egui::ScrollArea::vertical()
+                                    .id_salt("terminal")
+                                    .max_height(115.0)
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(&self.log)
+                                                .monospace()
+                                                .size(13.0)
+                                                .color(color(&palette, "text_dim")),
+                                        );
+                                    });
+                            });
+                    }
+                    if active {
+                        ui.horizontal(|ui| {
+                            if active {
+                                if pill(
+                                    ui,
+                                    if self.paused { "Resume" } else { "Pause" },
+                                    false,
+                                    &palette,
+                                )
+                                .clicked()
+                                {
+                                    self.paused = !self.paused;
+                                    self.send(
+                                        json!({"action":if self.paused {"pause"} else {"resume"}}),
+                                    );
+                                    self.message = if self.paused {
+                                        "Pausing…"
+                                    } else {
+                                        "Resuming…"
+                                    }
+                                    .into();
+                                }
+                                if pill(ui, "Stop", false, &palette).clicked() {
+                                    self.send(json!({"action":"stop"}));
+                                    self.message = "Stopping…".into();
+                                }
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("v{}", updater::VERSION))
+                                .color(color(&palette, "text_faint")),
+                        );
+                        self.updater.draw(ui, &self.root, active);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.hyperlink_to(
+                                RichText::new("★ Star on GitHub")
+                                    .color(Color32::from_rgb(232, 177, 66))
+                                    .strong(),
+                                "https://github.com/4Raisan/YT-Duo",
+                            );
+                            ui.hyperlink_to(
+                                "View release",
+                                "https://github.com/4Raisan/YT-Duo/releases/latest",
+                            );
+                        });
+                    });
+                });
+            });
+
+        let shell = layout.response.rect;
+        paint_grip(
+            root,
+            egui::pos2(shell.center().x, shell.top() + 7.0),
+            &palette,
+        );
+        paint_grip(
+            root,
+            egui::pos2(shell.center().x, shell.bottom() - 7.0),
+            &palette,
+        );
+        let limit = ctx
+            .input(|input| input.viewport().monitor_size)
+            .map_or(1050.0, |size| (size.y - 48.0).max(420.0));
+        let height = (layout.response.rect.height() + 1.0)
+            .ceil()
+            .clamp(420.0, limit);
+        if (self.desired_height - height).abs() > 1.0 {
+            self.desired_height = height;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                ctx.viewport_rect().width(),
+                height,
+            )));
+        }
+
+        if let Some(url) = self.confirm.clone() {
+            egui::Window::new("Already downloaded")
+                .collapsible(false)
+                .resizable(false)
+                .show(&ctx, |ui| {
+                    ui.label(url);
+                    ui.label("Download it again?");
+                    ui.horizontal(|ui| {
+                        for (text, approved) in [("Download again", true), ("Skip", false)] {
+                            if ui.button(text).clicked() {
+                                self.send(json!({"action":"confirm","approved":approved}));
+                                self.confirm = None;
+                            }
+                        }
+                    });
+                });
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if active {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.message = "Stop the active download before closing.".into();
+            } else {
+                let _ = self.save();
+            }
+        }
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([730.0, 565.0])
+            .with_min_inner_size([675.0, 420.0])
+            .with_decorations(false),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "YT-Duo Rust",
+        options,
+        Box::new(|cc| Ok(Box::new(Desktop::new(cc)))),
+    )
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::{Panel, THEMES, concise_diagnostic, draw_download_progress};
+    use eframe::egui;
+    use serde_json::Value;
+
+    #[test]
+    fn progress_keeps_a_fixed_height_and_leaves_room_for_the_footer() {
+        let context = egui::Context::default();
+        let themes: Value = serde_json::from_str(THEMES).unwrap();
+        for height in [500.0, 700.0, 950.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(730.0, height),
+                )),
+                ..Default::default()
+            };
+            let _ = context.run_ui(input, |ui| {
+                let row = draw_download_progress(
+                    ui,
+                    0.4,
+                    "Downloading…",
+                    "4.0 MB left · 2.0 MB downloaded · ETA 00:08",
+                    "1.2 MB/s",
+                    &themes["palettes"]["green"],
+                );
+                let footer = ui.label("v4.7.6");
+                assert_eq!(row.height(), 43.0);
+                assert!(footer.rect.top() >= row.bottom());
+                assert!(footer.rect.top() - row.bottom() < 12.0);
+                assert!(footer.rect.bottom() < height);
+            });
+        }
+    }
+
+    #[test]
+    fn opening_a_panel_replaces_the_other_one() {
+        let mut panel = Panel::Closed;
+        panel.toggle(Panel::Options);
+        assert!(panel == Panel::Options);
+        panel.toggle(Panel::Terminal);
+        assert!(panel == Panel::Terminal);
+        panel.toggle(Panel::Terminal);
+        assert!(panel == Panel::Closed);
+    }
+
+    #[test]
+    fn strips_traceback_lines_and_keeps_the_actionable_error() {
+        assert_eq!(
+            concise_diagnostic("Traceback (most recent call last):"),
+            None
+        );
+        assert_eq!(
+            concise_diagnostic("  File \"native_worker.py\", line 55"),
+            None
+        );
+        assert_eq!(
+            concise_diagnostic("[PYI-1:ERROR] Failed to execute script"),
+            None
+        );
+        assert_eq!(
+            concise_diagnostic("ytduo.split.SplitError: Split end must be after start."),
+            Some("Split end must be after start.".into())
+        );
+    }
+}
