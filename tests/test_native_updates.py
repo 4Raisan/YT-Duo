@@ -43,7 +43,10 @@ class NativeReleaseTests(unittest.TestCase):
             folder = Path(root) / "staging"
             folder.mkdir()
             with patch("ytduo.native_updates.tempfile.mkdtemp", return_value=str(folder)):
-                result = stage_setup("4.7.6", "4.7.8", ReleaseClient([listing], data))
+                events = []
+                result = stage_setup("4.7.6", "4.7.8", ReleaseClient([listing], data),
+                                     progress=lambda received, total: events.append((received, total)))
+                self.assertEqual(events, [(0, len(data)), (len(data), len(data))])
                 self.assertEqual(Path(result).read_bytes(), data)
                 Path(result).unlink()
                 with self.assertRaisesRegex(ValueError, "verification failed"):

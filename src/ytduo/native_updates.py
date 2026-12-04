@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import tempfile
+import time
 import urllib.request
 
 from .updates import AssetRedirect, RELEASE_URL, REPO_URL, tls_context, version_parts
@@ -55,7 +56,7 @@ def check_release(current, edition, client=None):
         return {"status": "offline", "url": RELEASE_URL}
 
 
-def stage_setup(current, latest, client=None):
+def stage_setup(current, latest, client=None, *, progress=None):
     client = client or opener()
     match = compatible_release(fetch_releases(client), "installed")
     if match is None or match[1] != latest or match[0] <= version_parts(current):
@@ -72,13 +73,21 @@ def stage_setup(current, latest, client=None):
         received = 0
         request = urllib.request.Request(asset["browser_download_url"],
                                          headers={"User-Agent": "YT-Duo-Rust"})
+        if progress:
+            progress(0, size)
+        last_report = time.monotonic()
         with client.open(request, timeout=30) as response, target.open("wb") as output:
-            while chunk := response.read(256 * 1024):
+            read = getattr(response, "read1", response.read)
+            while chunk := read(256 * 1024):
                 received += len(chunk)
                 if received > size:
                     raise ValueError("The installer exceeded its published size.")
                 hash_value.update(chunk)
                 output.write(chunk)
+                now = time.monotonic()
+                if progress and (received == size or now - last_report >= 0.15):
+                    progress(received, size)
+                    last_report = now
         if received != size or "sha256:" + hash_value.hexdigest() != expected:
             raise ValueError("Installer verification failed. The existing app is intact.")
         return str(target)

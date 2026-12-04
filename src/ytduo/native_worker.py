@@ -51,7 +51,10 @@ def main():
     if len(sys.argv) == 4 and sys.argv[1] == "--stage-rust-setup":
         from ytduo.native_updates import stage_setup
         try:
-            result = {"path": stage_setup(sys.argv[2], sys.argv[3])}
+            def report(received, total):
+                print(json.dumps({"progress": received, "total": total}), flush=True)
+
+            result = {"path": stage_setup(sys.argv[2], sys.argv[3], progress=report)}
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
             result = {"error": str(error)}
         print(json.dumps(result), flush=True)
