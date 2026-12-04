@@ -15,6 +15,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputBaseFilename=YT-Duo-{#AppVersion}-Rust-Setup
+SetupIconFile=..\src\ytduo\assets\icon.ico
 UninstallDisplayIcon={app}\YT-Duo-Rust.exe
 CloseApplications=yes
 RestartApplications=no
@@ -31,7 +32,7 @@ Source: "{#BundleDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BundleDir}\ytduo-rust-installed.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\YT-Duo Rust"; Filename: "{app}\YT-Duo-Rust.exe"
+Name: "{group}\YT-Duo Rust"; Filename: "{app}\YT-Duo-Rust.exe"; IconFilename: "{app}\YT-Duo-Rust.exe"; IconIndex: 0
 
 [Run]
 Filename: "{app}\YT-Duo-Rust.exe"; Description: "Open YT-Duo Rust"; Flags: postinstall nowait skipifsilent

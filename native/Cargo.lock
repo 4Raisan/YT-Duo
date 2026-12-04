@@ -3638,6 +3638,7 @@ name = "ytduo-desktop"
 version = "4.7.9"
 dependencies = [
  "eframe",
+ "find-msvc-tools",
  "image",
  "raw-window-handle",
  "rfd",

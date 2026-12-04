@@ -18,6 +18,7 @@ use split_time::SplitClock;
 mod window_chrome;
 
 const THEMES: &str = include_str!("palettes.json");
+const MIN_WINDOW_HEIGHT: f32 = 360.0;
 const ICON: &[u8] = include_bytes!("../../src/ytduo/assets/icon.png");
 
 fn color(palette: &Value, key: &str) -> Color32 {
@@ -1557,10 +1558,10 @@ impl eframe::App for Desktop {
         );
         let limit = ctx
             .input(|input| input.viewport().monitor_size)
-            .map_or(1050.0, |size| (size.y - 48.0).max(420.0));
+            .map_or(1050.0, |size| (size.y - 48.0).max(MIN_WINDOW_HEIGHT));
         let height = (layout.response.rect.height() + 1.0)
             .ceil()
-            .clamp(420.0, limit);
+            .clamp(MIN_WINDOW_HEIGHT, limit);
         if (self.desired_height - height).abs() > 1.0 {
             self.desired_height = height;
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
@@ -1598,11 +1599,20 @@ impl eframe::App for Desktop {
 }
 
 fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([730.0, 420.0])
+        .with_min_inner_size([675.0, MIN_WINDOW_HEIGHT])
+        .with_decorations(false);
+    if let Ok(icon) = image::load_from_memory(ICON) {
+        let icon = icon.into_rgba8();
+        viewport = viewport.with_icon(egui::IconData {
+            width: icon.width(),
+            height: icon.height(),
+            rgba: icon.into_raw(),
+        });
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([730.0, 565.0])
-            .with_min_inner_size([675.0, 420.0])
-            .with_decorations(false),
+        viewport,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
