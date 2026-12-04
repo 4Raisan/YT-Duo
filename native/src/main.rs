@@ -490,7 +490,7 @@ impl Desktop {
                             / 100.0,
                     );
                     self.transfer = transfer_details(d);
-                    self.speed = d["speed"].as_str().unwrap_or_default().trim().to_owned();
+                    self.speed = transfer_speed(d["speed_bytes_per_second"].as_f64());
                     self.message = if self.paused {
                         "Paused"
                     } else {
@@ -653,40 +653,20 @@ fn start_worker(root: PathBuf, ctx: egui::Context, request: Value) -> Download {
     }
 }
 
-fn size_text(bytes: u64) -> String {
-    let mut size = bytes as f64;
-    for unit in ["B", "KB", "MB", "GB", "TB"] {
-        if size < 1024.0 || unit == "TB" {
-            return if unit == "B" {
-                format!("{size:.0} B")
-            } else {
-                format!("{size:.1} {unit}")
-            };
-        }
-        size /= 1024.0;
+fn transfer_speed(speed: Option<f64>) -> String {
+    let Some(bytes) = speed.filter(|value| value.is_finite() && *value > 0.0) else {
+        return String::new();
+    };
+    if bytes >= 1_000_000.0 {
+        format!("{:.1} MB/s", bytes / 1_000_000.0)
+    } else {
+        format!("{:.1} KB/s", bytes / 1_000.0)
     }
-    unreachable!()
 }
 
 fn transfer_details(data: &Value) -> String {
     let mut fields = Vec::new();
-    if let Some(done) = data["downloaded_bytes"].as_u64() {
-        if let Some(total) = data["total_bytes"].as_u64() {
-            let approximation = if data["transfer_size"]
-                .as_str()
-                .is_some_and(|size| size.contains('~'))
-            {
-                "~"
-            } else {
-                ""
-            };
-            fields.push(format!(
-                "{approximation}{} left",
-                size_text(total.saturating_sub(done))
-            ));
-        }
-        fields.push(format!("{} downloaded", size_text(done)));
-    } else if let Some(size) = data["transfer_size"]
+    if let Some(size) = data["transfer_size"]
         .as_str()
         .filter(|size| !size.is_empty())
     {
@@ -709,34 +689,24 @@ fn draw_download_progress(
     // A progress row must never inherit the viewport's remaining height.
     let (row, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 43.0), egui::Sense::hover());
-    let left = (row.width() * 0.22).clamp(98.0, 145.0);
+    let left = 106.0;
     let bar = egui::Rect::from_min_max(
         row.min + egui::vec2(left, 22.0),
         row.max - egui::vec2(0.0, 2.0),
     );
-    let status_rect = egui::Rect::from_min_max(
-        egui::pos2(row.left(), bar.top()),
-        egui::pos2(bar.left() - 8.0, bar.bottom()),
+    ui.painter().text(
+        egui::pos2(row.left(), bar.center().y),
+        egui::Align2::LEFT_CENTER,
+        status,
+        egui::FontId::proportional(13.0),
+        color(palette, "text"),
     );
-    let detail_rect = egui::Rect::from_min_max(
-        egui::pos2(bar.left(), row.top()),
-        egui::pos2(bar.right(), bar.top() - 3.0),
-    );
-    ui.put(
-        status_rect,
-        egui::Label::new(RichText::new(status).strong())
-            .truncate()
-            .halign(egui::Align::Min),
-    );
-    ui.put(
-        detail_rect,
-        egui::Label::new(
-            RichText::new(details)
-                .size(12.0)
-                .color(color(palette, "text_dim")),
-        )
-        .truncate()
-        .halign(egui::Align::Max),
+    ui.painter().text(
+        egui::pos2(bar.right(), row.top()),
+        egui::Align2::RIGHT_TOP,
+        details,
+        egui::FontId::proportional(12.0),
+        color(palette, "text_dim"),
     );
     let progress = if progress.is_finite() {
         progress.clamp(0.0, 1.0)
@@ -1477,6 +1447,31 @@ impl eframe::App for Desktop {
                         {
                             self.panel.toggle(Panel::Terminal);
                         }
+                        if active {
+                            if pill(
+                                ui,
+                                if self.paused { "Resume" } else { "Pause" },
+                                false,
+                                &palette,
+                            )
+                            .clicked()
+                            {
+                                self.paused = !self.paused;
+                                self.send(
+                                    json!({"action":if self.paused {"pause"} else {"resume"}}),
+                                );
+                                self.message = if self.paused {
+                                    "Pausing…"
+                                } else {
+                                    "Resuming…"
+                                }
+                                .into();
+                            }
+                            if pill(ui, "Cancel", false, &palette).clicked() {
+                                self.send(json!({"action":"stop"}));
+                                self.message = "Stopping…".into();
+                            }
+                        }
                         if self.progress.is_none() && !self.message.is_empty() {
                             let width = (ui.available_width() - 180.0).max(20.0);
                             ui.allocate_ui_with_layout(
@@ -1525,35 +1520,6 @@ impl eframe::App for Desktop {
                                         );
                                     });
                             });
-                    }
-                    if active {
-                        ui.horizontal(|ui| {
-                            if active {
-                                if pill(
-                                    ui,
-                                    if self.paused { "Resume" } else { "Pause" },
-                                    false,
-                                    &palette,
-                                )
-                                .clicked()
-                                {
-                                    self.paused = !self.paused;
-                                    self.send(
-                                        json!({"action":if self.paused {"pause"} else {"resume"}}),
-                                    );
-                                    self.message = if self.paused {
-                                        "Pausing…"
-                                    } else {
-                                        "Resuming…"
-                                    }
-                                    .into();
-                                }
-                                if pill(ui, "Stop", false, &palette).clicked() {
-                                    self.send(json!({"action":"stop"}));
-                                    self.message = "Stopping…".into();
-                                }
-                            }
-                        });
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -1670,7 +1636,7 @@ mod layout_tests {
                     ui,
                     0.4,
                     "Downloading…",
-                    "4.0 MB left · 2.0 MB downloaded · ETA 00:08",
+                    "2.0 MB / 6.0 MB · ETA 00:08",
                     "1.2 MB/s",
                     &themes["palettes"]["green"],
                 );

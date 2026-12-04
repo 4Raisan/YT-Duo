@@ -224,6 +224,7 @@ def _make_hook(label, index, emit, should_stop=None, transfer=None):
                 "label": label,
                 "percent": strip_ansi(d.get("_percent_str", "")).strip(),
                 "speed": strip_ansi(d.get("_speed_str", "")).strip(),
+                "speed_bytes_per_second": d.get("speed"),
                 "eta": strip_ansi(d.get("_eta_str", "")).strip(),
                 **(transfer.update(label, d) if transfer else {}),
             })

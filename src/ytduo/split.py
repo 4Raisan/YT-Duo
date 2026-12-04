@@ -591,6 +591,7 @@ def run(info, index, settings, emit, should_stop=None):
                         minutes, seconds = divmod(max(0, eta_seconds), 60)
                         emit("progress", {"index": index, "label": label,
                             "speed": engine.format_size(rate) + "/s" if rate else "",
+                            "speed_bytes_per_second": rate,
                             "eta": f"{minutes:02d}:{seconds:02d}" if rate else "",
                             **transfer_state})
                     received += reader.received
