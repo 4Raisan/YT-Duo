@@ -18,9 +18,11 @@ pub struct Updater {
 
 impl Updater {
     pub fn new(ctx: &egui::Context, root: &Path) -> Self {
-        let installed = std::env::current_exe()
-            .ok()
-            .is_some_and(|exe| exe.with_file_name("ytduo-rust-installed.txt").is_file());
+        let installed = std::env::current_exe().ok().is_some_and(|exe| {
+            ["installed.txt", "ytduo-rust-installed.txt"]
+                .iter()
+                .any(|marker| exe.with_file_name(marker).is_file())
+        });
         let edition = if installed { "installed" } else { "portable" };
         Self {
             state: json!({"status":"checking"}),

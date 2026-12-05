@@ -43,6 +43,18 @@ fn project_root() -> PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
 }
 
+fn state_home(root: &Path) -> PathBuf {
+    if let Some(override_path) = std::env::var_os("YTDUO_HOME") {
+        return PathBuf::from(override_path);
+    }
+    if std::env::current_exe().is_ok_and(|exe| exe.with_file_name("installed.txt").is_file())
+        && let Some(local) = std::env::var_os("LOCALAPPDATA")
+    {
+        return PathBuf::from(local).join("YT-Duo").join("data");
+    }
+    root.to_owned()
+}
+
 fn worker_command(root: &Path) -> Command {
     let packaged = std::env::current_exe().ok().and_then(|path| {
         path.parent()
@@ -60,7 +72,7 @@ fn worker_command(root: &Path) -> Command {
     };
     command.env("PYTHONIOENCODING", "utf-8");
     if std::env::var_os("YTDUO_HOME").is_none() {
-        command.env("YTDUO_HOME", root);
+        command.env("YTDUO_HOME", state_home(root));
     }
     #[cfg(windows)]
     {
@@ -133,9 +145,7 @@ impl Desktop {
             .unwrap_or_default()
             .join("Downloads")
             .join("YT-Duo Downloads");
-        let state = std::env::var_os("YTDUO_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| root.clone());
+        let state = state_home(&root);
         let state = state.join(".ytduo");
         let preferences = state.join("native-config.json");
         let prefs: Value = [&preferences, &state.join("config.json")]
@@ -1617,7 +1627,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "YT-Duo Rust",
+        "YT-Duo",
         options,
         Box::new(|cc| Ok(Box::new(Desktop::new(cc)))),
     )
