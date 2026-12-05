@@ -36,6 +36,14 @@ class NativeReleaseTests(unittest.TestCase):
         self.assertEqual(check_release("4.7.6", "installed", client)["status"], "unpublished")
         self.assertEqual(check_release("4.7.6", "portable", client)["latest"], "4.7.9")
 
+    def test_normal_names_begin_at_48(self):
+        client = ReleaseClient([
+            release("4.7.9", ["YT-Duo-4.7.9-Rust-Setup.exe"]),
+            release("4.8.0", ["YT-Duo-4.8.0-Setup.exe", "YT-Duo-4.8.0-Portable.zip"]),
+        ])
+        self.assertTrue(check_release("4.7.9", "installed", client)["url"].endswith("4.8.0-Setup.exe"))
+        self.assertTrue(check_release("4.7.9", "portable", client)["url"].endswith("4.8.0-Portable.zip"))
+
     def test_installer_stage_checks_content_before_exposing_path(self):
         data = b"fixture installer"
         listing = release("4.7.8", ["YT-Duo-4.7.8-Rust-Setup.exe"], data)

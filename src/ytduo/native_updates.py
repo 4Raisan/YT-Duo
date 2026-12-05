@@ -33,13 +33,17 @@ def compatible_release(releases, edition):
         if not version or release.get("draft") or release.get("prerelease"):
             continue
         latest = ".".join(map(str, version))
-        asset_name = f"YT-Duo-{latest}-Rust-{suffix}"
-        url = f"{REPO_URL}/releases/download/v{latest}/{asset_name}"
-        asset = next((item for item in release.get("assets", ())
-                      if item.get("name") == asset_name
-                      and item.get("browser_download_url") == url), None)
-        if asset:
-            candidates.append((version, latest, asset))
+        names = [f"YT-Duo-{latest}-Rust-{suffix}"]
+        if version >= (4, 8, 0):
+            names.insert(0, f"YT-Duo-{latest}-{suffix}")
+        for name in names:
+            url = f"{REPO_URL}/releases/download/v{latest}/{name}"
+            asset = next((item for item in release.get("assets", ())
+                          if item.get("name") == name
+                          and item.get("browser_download_url") == url), None)
+            if asset:
+                candidates.append((version, latest, asset))
+                break
     return max(candidates, key=lambda item: item[0], default=None)
 
 

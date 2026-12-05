@@ -17,7 +17,7 @@ try {
     New-Item -ItemType Directory "$portable/worker/_internal/tools" -Force | Out-Null
     Copy-Item (Join-Path $tools '*') "$portable/worker/_internal/tools" -Recurse -Force
     if (!$WorkerOnly) {
-        Copy-Item -LiteralPath "native/target/release/ytduo-desktop.exe" -Destination "$portable/YT-Duo-Rust.exe" -Force
+        Copy-Item -LiteralPath "native/target/release/ytduo-desktop.exe" -Destination "$portable/YT-Duo.exe" -Force
     }
     Copy-Item LICENSE,THIRD_PARTY_NOTICES.md $portable -Force
     $portable
