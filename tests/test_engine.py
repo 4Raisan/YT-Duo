@@ -350,7 +350,7 @@ class Merge(TempWorkspace):
                              self.settings)
         self.assertEqual(os.listdir(self.settings.output_dir), [])
 
-    def test_merge_command_has_loglevel_and_faststart(self):
+    def test_merge_disables_stdin_and_preserves_faststart(self):
         captured = {}
 
         def fake(args, **kwargs):
@@ -363,6 +363,7 @@ class Merge(TempWorkspace):
                                new=self._sequencer(fake, self._ok_probe())):
             engine.merge(1, "T", self.video, self.audio, vfmt(), afmt(), self.settings)
 
+        self.assertIn("-nostdin", captured["args"])
         self.assertIn("-loglevel", captured["args"])
         self.assertIn("+faststart", captured["args"])
 

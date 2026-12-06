@@ -734,7 +734,7 @@ def merge(index, title, video_file, audio_file, video_fmt, audio_fmt,
             maps += ["-map", "0:a:0"]
 
     result = subprocess.run(
-        [find_ffmpeg(settings), "-y", "-loglevel", "error"]
+        [find_ffmpeg(settings), "-nostdin", "-y", "-loglevel", "error"]
         + inputs + maps + ["-c", "copy", "-movflags", "+faststart", out],
         capture_output=True, text=True,
     )
@@ -938,7 +938,7 @@ def run_music(url, index, title, formats, settings, emit, should_stop=None):
     try:
         if should_stop and should_stop():
             raise Cancelled()
-        result = subprocess.run([find_ffmpeg(settings), "-y", "-loglevel", "error",
+        result = subprocess.run([find_ffmpeg(settings), "-nostdin", "-y", "-loglevel", "error",
             "-i", source, "-map", "0:a:0", "-vn"] + encoding + [output],
             capture_output=True, text=True)
         if result.returncode or not os.path.isfile(output):

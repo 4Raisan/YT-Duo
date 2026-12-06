@@ -610,7 +610,7 @@ def run(info, index, settings, emit, should_stop=None):
                             raise SplitError("No decoding keyframe in the selected overlap.")
                         raw_start = float(keyframe["pts_time"])
                     normalized = os.path.join(work, "normalized-" + label + (".mp4" if label == "Video" else ".mka"))
-                    command([engine.find_ffmpeg(settings), "-y", "-v", "error", "-i", source,
+                    command([engine.find_ffmpeg(settings), "-nostdin", "-y", "-v", "error", "-i", source,
                         "-map", "0:v:0" if label == "Video" else "0:a:0", "-c", "copy",
                         "-avoid_negative_ts", "make_zero", "-f", "mp4" if label == "Video" else "matroska", normalized])
                     # FFmpeg's input -ss is relative to the normalized file's
@@ -632,7 +632,7 @@ def run(info, index, settings, emit, should_stop=None):
             if not video and settings.audio_format == "mp3":
                 encoding = ["-c:a", "libmp3lame"] + (["-b:a", f"{settings.audio_bitrate}k"]
                     if settings.audio_bitrate else ["-q:a", "0"])
-            command([engine.find_ffmpeg(settings), "-y", "-v", "error"] + inputs +
+            command([engine.find_ffmpeg(settings), "-nostdin", "-y", "-v", "error"] + inputs +
                 ["-t", str(duration)] + maps + encoding +
                 ["-avoid_negative_ts", "disabled"] + (["-f", "mp4", "-use_editlist", "1", "-movflags", "+faststart"]
                     if extension in ("mp4", "m4a") else []) + [output])
