@@ -632,6 +632,7 @@ def run(info, index, settings, emit, should_stop=None):
             if not video and settings.audio_format == "mp3":
                 encoding = ["-c:a", "libmp3lame"] + (["-b:a", f"{settings.audio_bitrate}k"]
                     if settings.audio_bitrate else ["-q:a", "0"])
+            emit("phase", {"index": index, "label": "Processing clip"})
             command([engine.find_ffmpeg(settings), "-nostdin", "-y", "-v", "error"] + inputs +
                 ["-t", str(duration)] + maps + encoding +
                 ["-avoid_negative_ts", "disabled"] + (["-f", "mp4", "-use_editlist", "1", "-movflags", "+faststart"]

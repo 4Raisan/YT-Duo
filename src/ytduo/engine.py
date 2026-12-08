@@ -310,7 +310,16 @@ def failure_info(exc):
             continue
         if any(phrase in message for phrase in phrases):
             return {"category": category, "reason": reason, "gui_action": gui, "cli_action": cli}
-    return {"category": "other", "reason": classify_error(exc), "gui_action": "", "cli_action": ""}
+    category, action = ("other", "Check the error details and retry this item.")
+    if isinstance(exc, MergeError):
+        category, action = "merge", "Check free disk space and access to the save folder, then retry."
+    elif isinstance(exc, ValidationError):
+        category, action = "verification", "Retry with Most compatible or choose another quality."
+    elif isinstance(exc, NoSuitableFormat):
+        category, action = "format", "Choose Best quality or another available resolution and retry."
+    elif isinstance(exc, PermissionError):
+        category, action = "permissions", "Choose a writable save folder and retry."
+    return {"category": category, "reason": classify_error(exc), "gui_action": action, "cli_action": ""}
 
 
 def run_with_cookie_fallback(url, index, total, settings, emit, should_stop, confirm_redownload):
@@ -396,7 +405,7 @@ def _base_opts(settings, logger):
     return opts
 
 
-def probe(url, settings, logger=None):
+def probe(url, settings, logger=None, *, quick=False):
     """Extract metadata without downloading.
 
     The download archive is deliberately NOT applied here: with it set and
@@ -406,6 +415,8 @@ def probe(url, settings, logger=None):
     opts = _base_opts(settings, logger or EngineLogger())
     opts.pop("download_archive", None)
     opts["skip_download"] = True
+    if quick:
+        opts["extractor_retries"] = 0
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     if not info:
@@ -525,7 +536,7 @@ def verify_output(path, video_fmt, audio_fmt, ffprobe_path):
 
     if vs is None:
         raise ValidationError("merged file has no video stream")
-    if audio_fmt is not None and not auds:
+    if (audio_fmt is not None or selector.acodec_of(video_fmt)) and not auds:
         raise ValidationError("merged file has no audio stream")
 
     problems = []
@@ -536,8 +547,10 @@ def verify_output(path, video_fmt, audio_fmt, ffprobe_path):
 
     expected_fps = selector.fps_of(video_fmt)
     actual_fps = _fps_from_ratio(vs.get("avg_frame_rate"))
-    if expected_fps and abs(actual_fps - expected_fps) > FPS_TOLERANCE:
-        problems.append(f"fps {actual_fps:.2f} != {expected_fps:.0f}")
+    # Average output FPS can differ from nominal metadata for variable-frame-rate video.
+    notes = []
+    if expected_fps and actual_fps and abs(actual_fps - expected_fps) > FPS_TOLERANCE:
+        notes.append(f"Average frame rate: {actual_fps:.2f} fps (listed: {expected_fps:.0f} fps).")
 
     family = selector.codec_family(selector.vcodec_of(video_fmt))
     expected_vc = FFPROBE_VIDEO_CODEC.get(family)
@@ -563,6 +576,7 @@ def verify_output(path, video_fmt, audio_fmt, ffprobe_path):
         "video_codec": vs.get("codec_name"),
         "audio_codec": auds[0].get("codec_name") if auds else None,
         "audio_streams": len(auds),
+        "notes": notes,
         "duration": round(duration, 1),
     }
 
@@ -733,6 +747,7 @@ def merge(index, title, video_file, audio_file, video_fmt, audio_fmt,
         if selector.acodec_of(video_fmt):
             maps += ["-map", "0:a:0"]
 
+    emit("phase", {"index": index, "label": "Merging" if audio_file else "Finalizing"})
     result = subprocess.run(
         [find_ffmpeg(settings), "-nostdin", "-y", "-loglevel", "error"]
         + inputs + maps + ["-c", "copy", "-movflags", "+faststart", out],
@@ -938,6 +953,7 @@ def run_music(url, index, title, formats, settings, emit, should_stop=None):
     try:
         if should_stop and should_stop():
             raise Cancelled()
+        emit("phase", {"index": index, "label": "Processing audio"})
         result = subprocess.run([find_ffmpeg(settings), "-nostdin", "-y", "-loglevel", "error",
             "-i", source, "-map", "0:a:0", "-vn"] + encoding + [output],
             capture_output=True, text=True)
@@ -985,7 +1001,7 @@ def run_item(url, index, total, settings, emit=None, should_stop=None,
         if should_stop and should_stop():
             raise Cancelled()
         if not approved:
-            emit("item_skipped", {"index": index, "url": url})
+            emit("item_skipped", {"index": index, "url": url, "title": title})
             return {"skipped": True}
     if settings.split_start is not None:
         report = split.run(info, index, settings, emit, should_stop)
@@ -1074,7 +1090,7 @@ def run_batch(urls, settings, emit=None, should_stop=None, take_more=None,
                 results.append({"url": url, "ok": True, "skipped": True})
             else:
                 results.append({"url": url, "ok": True, "report": report})
-                emit("item_ok", {"index": position, "report": report})
+                emit("item_ok", {"index": position, "url": url, "report": report})
         except (KeyboardInterrupt, Cancelled):
             emit("batch_interrupted", {"index": position})
             cancelled = True

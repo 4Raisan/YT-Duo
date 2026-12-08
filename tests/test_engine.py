@@ -350,6 +350,17 @@ class Merge(TempWorkspace):
                              self.settings)
         self.assertEqual(os.listdir(self.settings.output_dir), [])
 
+    def test_different_average_frame_rate_keeps_verified_output(self):
+        probe = self._ok_probe()
+        probe.stdout = probe.stdout.replace("30/1", "24/1")
+        with mock.patch.object(engine.subprocess, "run",
+                               new=self._sequencer(self._fake_run(), probe)):
+            report = engine.merge(1, "T", self.video, self.audio,
+                                  vfmt(fps=30), afmt(), self.settings)
+        self.assertTrue(os.path.isfile(report["path"]))
+        self.assertEqual(report["fps"], 24)
+        self.assertIn("listed: 30 fps", report["notes"][0])
+
     def test_merge_disables_stdin_and_preserves_faststart(self):
         captured = {}
 
