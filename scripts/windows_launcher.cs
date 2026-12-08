@@ -176,7 +176,14 @@ class Launcher {
     }
 
     static bool RuntimeReady(string root) {
+#if NATIVE_DESKTOP
+        string worker = Path.Combine(root, "worker");
+        if (!RegularPath(worker, true) || !RegularPath(Path.Combine(worker, "ytduo-worker.exe"), false))
+            return false;
+        string internalDir = Path.Combine(worker, "_internal");
+#else
         string internalDir = Path.Combine(root, "_internal");
+#endif
         string tools = Path.Combine(internalDir, "tools");
         return RegularPath(root, true) && RegularPath(internalDir, true) &&
             RegularPath(tools, true) && RegularPath(Path.Combine(root, "YT-Duo.exe"), false) &&
@@ -210,9 +217,12 @@ class Launcher {
             // A frozen Python parent may pass its private DLL search directory.
             // Reset only this helper process before replacement or relaunch.
             SetDllDirectory(null);
+#if !NATIVE_DESKTOP
             if (args.Length == 4 && args[0] == "--apply-update") return ApplyUpdate(args);
             CleanupUpdateStage();
+#endif
             string cache = CacheRoot();
+#if !NATIVE_DESKTOP
             string shellHelper = PrepareShell(cache);
             if (args.Length == 2 && (args[0] == "--open-folder" || args[0] == "--open-url")) {
                 SetDllDirectory(null);
@@ -222,6 +232,7 @@ class Launcher {
                     "\"" + args[1].Replace("\"", "") + "\"";
                 using (Process helper = Process.Start(action)) { helper.WaitForExit(); return helper.ExitCode; }
             }
+#endif
             byte[] payload = Resource("app.lzms");
             string digest = Digest(payload);
             string target = Path.Combine(cache, digest);
@@ -281,6 +292,10 @@ class Launcher {
             ProcessStartInfo start = new ProcessStartInfo(executable);
             start.UseShellExecute = false;
             start.WorkingDirectory = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+#if NATIVE_DESKTOP
+            if (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("YTDUO_HOME")))
+                start.EnvironmentVariables["YTDUO_HOME"] = start.WorkingDirectory;
+#else
             if (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("YTDUO_HOME")))
                 start.EnvironmentVariables["YTDUO_HOME"] = File.Exists(Path.Combine(
                     start.WorkingDirectory, "installed.txt")) ? Path.Combine(
@@ -290,6 +305,7 @@ class Launcher {
             start.EnvironmentVariables["YTDUO_LAUNCHER"] = Assembly.GetExecutingAssembly().Location;
             start.EnvironmentVariables["YTDUO_LAUNCHER_PID"] = Process.GetCurrentProcess().Id.ToString();
             start.EnvironmentVariables["YTDUO_SHELL_HELPER"] = shellHelper;
+#endif
             using (lease)
             using (Process child = Process.Start(start)) {
                 child.WaitForExit();

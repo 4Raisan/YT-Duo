@@ -238,9 +238,9 @@ exec "$PY" - "$@" <<'YTDUO_SOURCE'
         path.chmod(0o755)
 
 
-def windows_version_source():
+def windows_version_source(release_version=None):
     """Generate EXE metadata from the same version used by all release names."""
-    value = version() + ".0"
+    value = (release_version or version()) + ".0"
     return ('using System.Reflection;\n'
             + '[assembly: AssemblyVersion("' + value + '")]\n'
             + '[assembly: AssemblyFileVersion("' + value + '")]\n')
@@ -303,6 +303,34 @@ def build_windows(output):
         str(version_source),
         str(ROOT / "scripts/windows_launcher.cs"),
     ], cwd=ROOT, check=True)
+
+
+def build_native_portable(portable_zip, destination, release_version):
+    """Wrap the native folder payload in a self-extracting portable EXE."""
+    destination = Path(destination).resolve()
+    with tempfile.TemporaryDirectory(prefix="ytduo-native-", dir=destination.parent) as folder:
+        workspace = Path(folder)
+        payload = workspace / "app.zip"
+        with zipfile.ZipFile(portable_zip) as source, zipfile.ZipFile(payload, "w") as target:
+            for entry in source.infolist():
+                if entry.is_dir():
+                    continue
+                with source.open(entry) as src, target.open(entry.filename, "w") as dst:
+                    shutil.copyfileobj(src, dst)
+        compressed = workspace / "app.lzms"
+        compress_windows_payload(payload, compressed)
+        metadata = workspace / "windows-version.cs"
+        metadata.write_text(windows_version_source(release_version), encoding="utf-8")
+        executable = workspace / destination.name
+        compiler = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        subprocess.run([
+            str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/define:NATIVE_DESKTOP",
+            "/reference:System.Windows.Forms.dll", "/reference:System.IO.Compression.dll",
+            "/win32icon:" + str(ROOT / "src/ytduo/assets/icon.ico"),
+            "/out:" + str(executable), "/resource:" + str(compressed) + ",app.lzms",
+            str(metadata), str(ROOT / "scripts/windows_launcher.cs"),
+        ], cwd=ROOT, check=True)
+        executable.replace(destination)
 
 
 def compress_windows_payload(source, destination):

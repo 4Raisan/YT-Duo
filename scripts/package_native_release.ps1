@@ -31,6 +31,13 @@ try {
     } finally {$archive.Dispose()}
 } finally {$stream.Dispose()}
 Move-Item -LiteralPath $stagedZip -Destination $zip -Force
+# A distinct filename prevents the legacy Tk updater from treating this as its own EXE.
+$portableExe = Join-Path $destination "YT-Duo-$version-Windows-Portable.exe"
+Push-Location $root
+try {
+    py -c "from scripts.build_release import build_native_portable; import sys; build_native_portable(*sys.argv[1:])" $zip $portableExe $version
+    if ($LASTEXITCODE -ne 0) { throw "Portable EXE packaging failed" }
+} finally { Pop-Location }
 # The marker belongs inside Setup only.
 $installerSource = Join-Path $destination "installer-input-$version"
 New-Item -ItemType Directory $installerSource -Force | Out-Null
@@ -40,7 +47,7 @@ Copy-Item (Join-Path $bundle "worker/*") (Join-Path $installerSource "worker") -
 Set-Content -LiteralPath (Join-Path $installerSource "installed.txt") -Value "installed"
 & $ISCC "/DAppVersion=$version" "/DBundleDir=$installerSource" "/O$destination" (Join-Path $PSScriptRoot "native_setup.iss")
 $setup = Join-Path $destination "YT-Duo-$version-Setup.exe"
-@($zip,$setup) | ForEach-Object {
+@($zip,$portableExe,$setup) | ForEach-Object {
     "$((Get-FileHash -LiteralPath $_).Hash.ToLowerInvariant())  $(Split-Path $_ -Leaf)"
 } | Set-Content -LiteralPath (Join-Path $destination "SHA256SUMS.txt") -Encoding ascii
 $destination
