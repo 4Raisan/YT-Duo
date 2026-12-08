@@ -69,12 +69,39 @@ def main():
         print(json.dumps(check_release(sys.argv[2], sys.argv[3])), flush=True)
         return
     if len(sys.argv) == 4 and sys.argv[1] == "--stage-rust-setup":
-        from ytduo.native_updates import stage_setup
-        try:
-            def report(received, total):
-                print(json.dumps({"progress": received, "total": total}), flush=True)
+        from ytduo.native_updates import UpdateCancelled, stage_setup
 
-            result = {"path": stage_setup(sys.argv[2], sys.argv[3], progress=report)}
+        condition = threading.Condition()
+        action = "resume"
+
+        def controls():
+            nonlocal action
+            with open(sys.stdin.fileno(), "rb", buffering=0, closefd=False) as stream:
+                for line in stream:
+                    command = line.strip()
+                    if command not in (b"pause", b"resume", b"cancel"):
+                        continue
+                    with condition:
+                        action = command.decode("ascii")
+                        condition.notify_all()
+                    if command == b"cancel":
+                        return
+
+        def checkpoint():
+            with condition:
+                condition.wait_for(lambda: action != "pause")
+                if action == "cancel":
+                    raise UpdateCancelled()
+
+        def report(received, total):
+            print(json.dumps({"progress": received, "total": total}), flush=True)
+
+        threading.Thread(target=controls, daemon=True).start()
+        try:
+            result = {"path": stage_setup(sys.argv[2], sys.argv[3], progress=report,
+                                          checkpoint=checkpoint)}
+        except UpdateCancelled:
+            result = {"cancelled": True}
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
             result = {"error": str(error)}
         print(json.dumps(result), flush=True)

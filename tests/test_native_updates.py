@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ytduo.native_updates import RELEASES_API, check_release, stage_setup
+from ytduo.native_updates import RELEASES_API, UpdateCancelled, check_release, stage_setup
 
 
 class ReleaseClient:
@@ -60,3 +60,29 @@ class NativeReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "verification failed"):
                     stage_setup("4.7.6", "4.7.8", ReleaseClient([listing], b"x" * len(data)))
                 self.assertFalse(folder.exists())
+
+    def test_update_reports_size_before_staging(self):
+        data = b"fixture installer"
+        client = ReleaseClient([release("4.8.2", ["YT-Duo-4.8.2-Setup.exe"], data)])
+        self.assertEqual(check_release("4.8.1", "installed", client)["size"], len(data))
+
+    def test_cancel_after_transfer_removes_staged_file(self):
+        data = b"fixture installer"
+        client = ReleaseClient([release("4.8.2", ["YT-Duo-4.8.2-Setup.exe"], data)], data)
+        cancel = False
+
+        def progress(received, total):
+            nonlocal cancel
+            cancel = received == total
+
+        def checkpoint():
+            if cancel:
+                raise UpdateCancelled()
+
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "staging"
+            folder.mkdir()
+            with patch("ytduo.native_updates.tempfile.mkdtemp", return_value=str(folder)):
+                with self.assertRaises(UpdateCancelled):
+                    stage_setup("4.8.1", "4.8.2", client, progress=progress, checkpoint=checkpoint)
+            self.assertFalse(folder.exists())
