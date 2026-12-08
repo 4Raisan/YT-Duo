@@ -18,11 +18,11 @@
 
 ## Download
 
-**[Windows 4.8.1](https://github.com/4Raisan/YT-Duo/releases/tag/v4.8.1) · [Legacy 4.7.6](https://github.com/4Raisan/YT-Duo/releases/tag/v4.7.6)**
+**[Windows 4.8.2](https://github.com/4Raisan/YT-Duo/releases/tag/v4.8.2) · [Legacy 4.7.6](https://github.com/4Raisan/YT-Duo/releases/tag/v4.7.6)**
 
 | Platform | Download |
 | --- | --- |
-| Windows 10/11 x64 | [Portable ZIP](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.1/YT-Duo-4.8.1-Portable.zip) · [Setup](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.1/YT-Duo-4.8.1-Setup.exe) |
+| Windows 10/11 x64 | [Portable EXE](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.2/YT-Duo-4.8.2-Windows-Portable.exe) · [Portable ZIP](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.2/YT-Duo-4.8.2-Portable.zip) · [Setup](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.2/YT-Duo-4.8.2-Setup.exe) |
 | Linux | [Launcher](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-Linux.sh) |
 | macOS | [Launcher](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-macOS.command) |
 
@@ -30,7 +30,7 @@
 
 **Linux/macOS and source installs:** follow the [dependency setup guide](Releases/README.md#dependencies).
 
-For Windows 4.8.1, extract the entire portable ZIP or run Setup. Users of a 4.7.x Windows build should run the 4.8.1 Setup manually once. Windows builds are unsigned. Unix downloads are Python launchers, not native app bundles; native macOS GUI execution is unverified. See the [download guide](Releases/README.md) for setup, [source ZIP](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-source.zip), and [checksums](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.1/SHA256SUMS.txt).
+For Windows 4.8.2, run the Portable EXE, extract the entire Portable ZIP, or run Setup. Users of a 4.7.x Windows build should run the 4.8.2 Setup manually once. Windows builds are unsigned. Unix downloads are Python launchers, not native app bundles; native macOS GUI execution is unverified. See the [download guide](Releases/README.md) for setup, [source ZIP](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-source.zip), and [checksums](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.2/SHA256SUMS.txt).
 
 For newer downloads, see the [latest release](https://github.com/4Raisan/YT-Duo/releases/latest).
 

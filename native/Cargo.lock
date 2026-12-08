@@ -3635,7 +3635,7 @@ dependencies = [
 
 [[package]]
 name = "ytduo-desktop"
-version = "4.8.1"
+version = "4.8.2"
 dependencies = [
  "eframe",
  "find-msvc-tools",
