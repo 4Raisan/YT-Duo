@@ -26,7 +26,8 @@ class DependencyTests(unittest.TestCase):
                 self.assertEqual(engine.find_ffmpeg(), str(tools / "ffmpeg.exe"))
                 self.assertEqual(engine.find_ffprobe(), str(tools / "ffprobe.exe"))
                 self.assertEqual(dependencies.find_deno(), str(tools / "deno.exe"))
-                settings = Settings(ffmpeg_path="custom-ffmpeg", ffprobe_path="custom-ffprobe")
+                settings = Settings(root=folder, output_dir=folder,
+                                    ffmpeg_path="custom-ffmpeg", ffprobe_path="custom-ffprobe")
                 self.assertEqual(engine.find_ffmpeg(settings), "custom-ffmpeg")
                 self.assertEqual(engine.find_ffprobe(settings), "custom-ffprobe")
 
