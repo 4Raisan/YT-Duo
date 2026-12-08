@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, Color32, RichText};
 use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -100,6 +101,41 @@ impl Panel {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum QueueStatus {
+    #[default]
+    Queued,
+    Active,
+    Saved,
+    Skipped,
+    Failed,
+    Stopped,
+}
+
+impl QueueStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Active => "Active",
+            Self::Saved => "Saved",
+            Self::Skipped => "Skipped",
+            Self::Failed => "Failed",
+            Self::Stopped => "Stopped",
+        }
+    }
+
+    fn pending(self) -> bool {
+        matches!(self, Self::Queued | Self::Stopped)
+    }
+}
+
+#[derive(Default)]
+struct QueueItem {
+    title: String,
+    status: QueueStatus,
+    detail: String,
+}
+
 struct Desktop {
     root: PathBuf,
     preferences: PathBuf,
@@ -109,6 +145,12 @@ struct Desktop {
     url: String,
     output: String,
     queue: Vec<String>,
+    queue_items: HashMap<String, QueueItem>,
+    active_url: Option<String>,
+    phase: String,
+    title_pending: VecDeque<String>,
+    title_job: Option<Receiver<(String, Value)>>,
+    preview_cache: HashMap<String, Value>,
     log: String,
     message: String,
     progress: Option<f32>,
@@ -203,6 +245,12 @@ impl Desktop {
             url: String::new(),
             output,
             queue: vec![],
+            queue_items: HashMap::new(),
+            active_url: None,
+            phase: String::new(),
+            title_pending: VecDeque::new(),
+            title_job: None,
+            preview_cache: HashMap::new(),
             log: String::new(),
             message: String::new(),
             progress: None,
@@ -265,78 +313,168 @@ impl Desktop {
             self.auto_url = Some(self.preview_url.clone());
         }
         self.preview = json!({"status":"scanning","message":"Scanning…"});
-        self.preview_due = Some(Instant::now() + Duration::from_millis(300));
-        ctx.request_repaint_after(Duration::from_millis(300));
+        let delay = Duration::from_millis(if pasted { 0 } else { 180 });
+        self.preview_due = Some(Instant::now() + delay);
+        ctx.request_repaint_after(delay);
+    }
+
+    fn accept_preview(&mut self, ctx: &egui::Context, url: String, result: Value) {
+        if result["status"] == "ready" {
+            if self.preview_cache.len() >= 64 {
+                self.preview_cache.clear();
+            }
+            self.preview_cache.insert(url.clone(), result.clone());
+            if let Some(title) = result["title"].as_str()
+                && let Some(item) = self.queue_items.get_mut(&url)
+            {
+                item.title = title.to_owned();
+            }
+        }
+        if url != self.preview_url || self.preview_due.is_some() {
+            return;
+        }
+        self.preview = result;
+        let ready = if self.audio {
+            self.preview["audio"].as_bool().unwrap_or(false)
+        } else {
+            self.available_heights()
+                .is_some_and(|heights| !heights.is_empty())
+        };
+        if ready
+            && self.automatic
+            && self.auto_url.take().as_deref() == Some(url.as_str())
+            && self.download.is_none()
+        {
+            self.start(ctx, vec![url], false);
+            if self.download.is_some() && !self.split {
+                self.url.clear();
+                self.schedule_preview(ctx, false);
+            }
+        }
     }
 
     fn preview_tick(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.title_job {
+            match job.try_recv() {
+                Ok((url, result)) => {
+                    self.title_job = None;
+                    if let Some(item) = self.queue_items.get_mut(&url)
+                        && item.title.is_empty()
+                        && let Some(title) = result["title"].as_str()
+                    {
+                        item.title = title.to_owned();
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.title_job = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(job) = &self.preview_job {
             match job.try_recv() {
                 Ok((url, result)) => {
                     self.preview_job = None;
-                    if url == self.preview_url && self.preview_due.is_none() {
-                        self.preview = result;
-                        let ready = if self.audio {
-                            self.preview["audio"].as_bool().unwrap_or(false)
-                        } else {
-                            self.available_heights()
-                                .is_some_and(|heights| !heights.is_empty())
-                        };
-                        if ready
-                            && self.automatic
-                            && self.auto_url.take().as_deref() == Some(url.as_str())
-                            && self.download.is_none()
-                        {
-                            self.start(ctx, vec![url], false);
-                            if self.download.is_some() && !self.split {
-                                self.url.clear();
-                                self.schedule_preview(ctx, false);
-                            }
-                        }
-                    }
+                    self.accept_preview(ctx, url, result);
                 }
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.preview_job = None;
-                    self.preview =
-                        json!({"status":"unverified","message":"Could not verify this link"});
+                Err(mpsc::TryRecvError::Disconnected) => self.preview_job = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(due) = self.preview_due {
+            if let Some(delay) = due.checked_duration_since(Instant::now()) {
+                ctx.request_repaint_after(delay);
+            } else if self.preview_job.is_none() {
+                self.preview_due = None;
+                let url = self.preview_url.clone();
+                if let Some(result) = self.preview_cache.get(&url).cloned() {
+                    self.accept_preview(ctx, url, result);
+                } else {
+                    self.preview_job = Some(link_job(
+                        &self.root,
+                        ctx,
+                        "--preview",
+                        url,
+                        self.prefs["cookies_from_browser"].clone(),
+                    ));
                 }
             }
         }
-        let Some(due) = self.preview_due else { return };
-        if let Some(delay) = due.checked_duration_since(Instant::now()) {
-            ctx.request_repaint_after(delay);
-            return;
+        if self.title_job.is_none() && self.preview_due.is_none() && self.preview_job.is_none() {
+            while let Some(url) = self.title_pending.pop_front() {
+                if self
+                    .queue_items
+                    .get(&url)
+                    .is_some_and(|item| item.title.is_empty())
+                {
+                    self.title_job =
+                        Some(link_job(&self.root, ctx, "--queue-title", url, Value::Null));
+                    break;
+                }
+            }
         }
-        self.preview_due = None;
-        let url = self.preview_url.clone();
-        let request = json!({"url":url,"browser":self.prefs["cookies_from_browser"]});
-        let root = self.root.clone();
-        let ctx = ctx.clone();
-        let (send, receive) = mpsc::channel();
-        self.preview_job = Some(receive);
-        thread::spawn(move || {
-            let result = (|| -> Option<Value> {
-                let mut child = worker_command(&root)
-                    .arg("--preview")
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .ok()?;
-                if let Some(mut input) = child.stdin.take() {
-                    let _ = writeln!(input, "{request}");
-                }
-                let output = child.wait_with_output().ok()?;
-                if !output.status.success() {
-                    return None;
-                }
-                serde_json::from_slice(&output.stdout).ok()
-            })();
-            let fallback = || json!({"status":"unverified","message":"Could not verify this link"});
-            let _ = send.send((url, result.unwrap_or_else(fallback)));
-            ctx.request_repaint();
-        });
+    }
+
+    fn enqueue(&mut self, urls: Vec<String>) -> Vec<String> {
+        let mut added = Vec::new();
+        for url in urls {
+            if self.queue_items.contains_key(&url) {
+                continue;
+            }
+            let title = self
+                .preview_cache
+                .get(&url)
+                .and_then(|v| v["title"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            if title.is_empty() {
+                self.title_pending.push_back(url.clone());
+            }
+            self.queue.push(url.clone());
+            self.queue_items.insert(
+                url.clone(),
+                QueueItem {
+                    title,
+                    ..QueueItem::default()
+                },
+            );
+            added.push(url);
+        }
+        added
+    }
+
+    fn queue_urls(&self, filter: impl Fn(QueueStatus) -> bool) -> Vec<String> {
+        self.queue
+            .iter()
+            .filter(|url| filter(self.queue_items[*url].status))
+            .cloned()
+            .collect()
+    }
+
+    fn active_item(&self) -> &str {
+        self.active_url
+            .as_deref()
+            .map(|url| {
+                let title = &self.queue_items[url].title;
+                if title.is_empty() { url } else { title }
+            })
+            .unwrap_or("Download")
+    }
+
+    fn phase(&mut self, phase: &str) {
+        if self.phase != phase {
+            self.phase = phase.to_owned();
+            self.note(&format!("{} · {phase}", self.active_item()));
+        }
+        self.message = format!("{phase}…");
+    }
+
+    fn finish_item(&mut self, url: &str, status: QueueStatus, detail: String) {
+        if let Some(item) = self.queue_items.get_mut(url) {
+            item.status = status;
+            item.detail = detail;
+        }
+        if self.active_url.as_deref() == Some(url) {
+            self.active_url = None;
+        }
     }
 
     fn available_heights(&self) -> Option<&Vec<Value>> {
@@ -422,6 +560,11 @@ impl Desktop {
         {
             return;
         }
+        let mut unique = std::collections::HashSet::new();
+        let urls: Vec<_> = urls
+            .into_iter()
+            .filter(|url| unique.insert(url.clone()))
+            .collect();
         if self.split && self.from.range_error(&self.to).is_some() {
             self.split_attempted = true;
             return;
@@ -440,13 +583,21 @@ impl Desktop {
                 .split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>(),
             "split_start": self.split.then(|| self.from.timestamp()), "split_end": self.split.then(|| self.to.timestamp())
         });
+        self.enqueue(urls.clone());
+        for url in &urls {
+            let item = self.queue_items.get_mut(url).unwrap();
+            item.status = QueueStatus::Queued;
+            item.detail.clear();
+        }
         self.download = Some(start_worker(
             self.root.clone(),
             ctx.clone(),
             json!({"urls": urls, "settings": settings}),
         ));
         self.paused = false;
-        self.panel = Panel::Terminal;
+        if self.panel == Panel::Closed {
+            self.panel = Panel::Terminal;
+        }
         self.progress = Some(0.0);
         self.transfer.clear();
         self.speed.clear();
@@ -481,13 +632,60 @@ impl Desktop {
             let d = &event["data"];
             match event["event"].as_str().unwrap_or_default() {
                 "item_start" => {
+                    if let Some(url) = d["url"].as_str() {
+                        self.active_url = Some(url.to_owned());
+                        if let Some(item) = self.queue_items.get_mut(url) {
+                            item.status = QueueStatus::Active;
+                            item.detail.clear();
+                        }
+                        if let Some(index) = self.queue.iter().position(|item| item == url) {
+                            self.queue_page = index / 3;
+                        }
+                    }
+                    self.phase.clear();
+                    self.message = "Checking link…".into();
                     self.progress = Some(0.0);
                     self.transfer.clear();
                     self.speed.clear();
                 }
                 "probe" => {
-                    if let Some(title) = d["title"].as_str() {
-                        self.note(title);
+                    if let Some(url) = &self.active_url
+                        && let Some(item) = self.queue_items.get_mut(url)
+                        && let Some(title) = d["title"].as_str()
+                    {
+                        item.title = title.to_owned();
+                    }
+                    self.phase("Downloading");
+                }
+                "phase" => {
+                    if let Some(label) = d["label"].as_str() {
+                        self.phase(label);
+                        self.speed.clear();
+                    }
+                }
+                "item_skipped" => {
+                    if let Some(url) = d["url"].as_str() {
+                        if let Some(title) = d["title"].as_str()
+                            && let Some(item) = self.queue_items.get_mut(url)
+                        {
+                            item.title = title.to_owned();
+                        }
+                        self.note(&format!("{} · Skipped existing file", self.active_item()));
+                        self.finish_item(
+                            url,
+                            QueueStatus::Skipped,
+                            "Existing file found in download history.".into(),
+                        );
+                    }
+                }
+                "batch_interrupted" => {
+                    if let Some(url) = self.active_url.clone() {
+                        self.note(&format!("{} · Stopped", self.active_item()));
+                        self.finish_item(
+                            &url,
+                            QueueStatus::Stopped,
+                            "Download stopped. Start queue to resume.".into(),
+                        );
                     }
                 }
                 "progress" => {
@@ -509,31 +707,53 @@ impl Desktop {
                     }
                     .into();
                 }
-                "warning" => self.note(d["message"].as_str().unwrap_or("")),
-                "item_failed" => {
-                    self.note(&format!(
-                        "Failed · {}",
-                        d["reason"].as_str().unwrap_or("Download failed.")
-                    ));
-                    if let Some(url) = d["url"]
-                        .as_str()
-                        .filter(|url| !self.queue.iter().any(|item| item == *url))
+                "warning" => {
+                    if let Some(message) = d["message"].as_str()
+                        && message.starts_with("Could not remove completed temporary stream")
                     {
-                        self.queue.push(url.to_owned());
+                        self.note("Cleanup warning · The saved file is ready. A temporary stream could not be removed.");
+                    }
+                }
+                "retry" => self.note(&format!("{} · Retrying transfer", self.active_item())),
+                "item_failed" => {
+                    let reason = d["reason"].as_str().unwrap_or("Download failed.");
+                    let action = d["gui_action"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Retry this item.");
+                    self.note(&format!(
+                        "{} · Failed\n{reason}\nTry: {action}",
+                        self.active_item()
+                    ));
+                    if let Some(url) = d["url"].as_str() {
+                        self.finish_item(url, QueueStatus::Failed, format!("{reason}\n{action}"));
                     }
                 }
                 "item_ok" => {
-                    if let Some(path) = d["report"]["path"].as_str() {
-                        self.note(&format!("Saved {path}"));
-                        if self.prefs["open_after_download"].as_bool().unwrap_or(false) {
-                            if let Some(parent) = Path::new(path).parent() {
-                                let _ = Command::new("explorer.exe").arg(parent).spawn();
-                            }
+                    let path = d["report"]["path"].as_str().unwrap_or_default();
+                    self.note(&format!("{} · Saved", self.active_item()));
+                    if let Some(notes) = d["report"]["notes"].as_array() {
+                        for note in notes.iter().filter_map(Value::as_str) {
+                            self.note(note);
                         }
+                    }
+                    if let Some(url) = d["url"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| self.active_url.clone())
+                    {
+                        self.finish_item(&url, QueueStatus::Saved, path.to_owned());
+                    }
+                    if !path.is_empty()
+                        && self.prefs["open_after_download"].as_bool().unwrap_or(false)
+                        && let Some(parent) = Path::new(path).parent()
+                    {
+                        let _ = Command::new("explorer.exe").arg(parent).spawn();
                     }
                 }
                 "browser_retry" => self.note(&format!(
-                    "Trying {} cookies…",
+                    "{} · Checking access with {}",
+                    self.active_item(),
                     d["browser"].as_str().unwrap_or_default()
                 )),
                 "confirm_redownload" => self.confirm = d["url"].as_str().map(str::to_owned),
@@ -544,8 +764,8 @@ impl Desktop {
                         "Done"
                     };
                     self.message = format!(
-                        "{label} · {} downloaded · {} failed",
-                        d["completed"], d["failed"]
+                        "{label} · {} saved · {} skipped · {} failed",
+                        d["completed"], d["skipped"], d["failed"]
                     );
                 }
                 "worker_error" => {
@@ -560,6 +780,14 @@ impl Desktop {
                     self.note(&message);
                 }
                 "exit" => {
+                    if let Some(url) = self.active_url.clone() {
+                        self.finish_item(
+                            &url,
+                            QueueStatus::Failed,
+                            "Download engine stopped before reporting a result. Retry this item."
+                                .into(),
+                        );
+                    }
                     self.confirm = None;
                     self.download = None;
                     self.progress = None;
@@ -576,6 +804,50 @@ impl Desktop {
             }
         }
     }
+}
+
+fn link_job(
+    root: &Path,
+    ctx: &egui::Context,
+    mode: &'static str,
+    url: String,
+    browser: Value,
+) -> Receiver<(String, Value)> {
+    let (send, receive) = mpsc::channel();
+    let root = root.to_owned();
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        let result = (|| -> Option<Value> {
+            let mut child = worker_command(&root)
+                .arg(mode)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            if let Some(mut input) = child.stdin.take() {
+                let _ = writeln!(input, "{}", json!({"url":url,"browser":browser}));
+            }
+            let deadline =
+                Instant::now() + Duration::from_secs(if mode == "--preview" { 12 } else { 7 });
+            loop {
+                if child.try_wait().ok()?.is_some() {
+                    let output = child.wait_with_output().ok()?;
+                    return serde_json::from_slice(&output.stdout).ok();
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        })();
+        let fallback = || json!({"status":"unverified","message":"Couldn't check qualities yet. You can still download."});
+        let _ = send.send((url, result.unwrap_or_else(fallback)));
+        ctx.request_repaint();
+    });
+    receive
 }
 
 fn start_worker(root: PathBuf, ctx: egui::Context, request: Value) -> Download {
@@ -803,6 +1075,59 @@ fn pill(ui: &mut egui::Ui, text: &str, selected: bool, palette: &Value) -> egui:
     )
 }
 
+fn compact_control(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    label: &str,
+    size: f32,
+    enabled: bool,
+    palette: &Value,
+) -> egui::Response {
+    let button = egui::Button::new(
+        RichText::new(glyph)
+            .size(17.0)
+            .color(color(palette, "text")),
+    )
+    .fill(color(palette, "surface_alt"))
+    .stroke(egui::Stroke::new(1.0, color(palette, "border")))
+    .corner_radius(6)
+    .min_size(egui::vec2(size, size));
+    ui.add_enabled(enabled, button).on_hover_text(label)
+}
+
+fn queue_status_mark(ui: &mut egui::Ui, status: QueueStatus, palette: &Value) {
+    let (space, _) = ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::hover());
+    let center = space.center();
+    let painter = ui.painter();
+    let offset = |x, y| center + egui::vec2(x, y);
+    match status {
+        QueueStatus::Active => {
+            let ink = color(palette, "accent");
+            painter.circle_filled(center, 7.0, ink.gamma_multiply(0.17));
+            painter.circle_filled(center, 5.5, ink.gamma_multiply(0.3));
+            painter.circle_filled(center, 3.5, ink);
+        }
+        QueueStatus::Saved => {
+            let stroke = egui::Stroke::new(1.9, color(palette, "success"));
+            painter.line_segment([offset(-5.0, 0.0), offset(-1.5, 3.4)], stroke);
+            painter.line_segment([offset(-1.5, 3.4), offset(5.0, -4.0)], stroke);
+        }
+        QueueStatus::Failed => {
+            let ink = color(palette, "danger");
+            painter.add(egui::Shape::closed_line(
+                vec![offset(0.0, -6.0), offset(6.5, 5.0), offset(-6.5, 5.0)],
+                egui::Stroke::new(1.4, ink),
+            ));
+            painter.line_segment(
+                [offset(0.0, -2.5), offset(0.0, 0.8)],
+                egui::Stroke::new(1.4, ink),
+            );
+            painter.circle_filled(offset(0.0, 3.0), 0.8, ink);
+        }
+        _ => {}
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Triangle {
     Up,
@@ -951,10 +1276,12 @@ impl eframe::App for Desktop {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("×").clicked() && !active {
+                        if compact_control(ui, "×", "Close YT-Duo", 28.0, !active, &palette)
+                            .clicked()
+                        {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        if ui.button("−").clicked() {
+                        if compact_control(ui, "−", "Minimize", 28.0, true, &palette).clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
                         let themes = pill(ui, "Themes    ", false, &palette);
@@ -1013,7 +1340,7 @@ impl eframe::App for Desktop {
                 ui.scope(|ui| {
                     let mut start = false;
                     ui.horizontal(|ui| {
-                        let edit_width = (ui.available_width() - 238.0).max(100.0);
+                        let edit_width = (ui.available_width() - 247.0).max(100.0);
                         egui::Frame::new()
                             .fill(color(&palette, "surface_alt"))
                             .stroke(egui::Stroke::new(1.0, color(&palette, "border")))
@@ -1064,12 +1391,17 @@ impl eframe::App for Desktop {
                                         self.schedule_preview(&ctx, pasted);
                                     }
                                     if self.url.is_empty() {
-                                        ui.allocate_space(egui::vec2(17.0, 17.0));
+                                        ui.allocate_space(egui::vec2(26.0, 26.0));
                                     } else {
-                                        if ui
-                                            .small_button("×")
-                                            .on_hover_text("Clear link")
-                                            .clicked()
+                                        if compact_control(
+                                            ui,
+                                            "×",
+                                            "Clear link",
+                                            26.0,
+                                            true,
+                                            &palette,
+                                        )
+                                        .clicked()
                                         {
                                             self.url.clear();
                                             self.schedule_preview(&ctx, false);
@@ -1081,11 +1413,10 @@ impl eframe::App for Desktop {
                             });
                         start |= primary(ui, "Download", &palette, 86.0).clicked();
                         if pill(ui, "+ Queue", false, &palette).clicked() {
-                            let urls = self.links();
+                            let urls = self.enqueue(self.links());
                             if active && !urls.is_empty() {
                                 self.send(json!({"action":"add","urls":urls}));
                             }
-                            self.queue.extend(urls);
                             self.url.clear();
                             self.schedule_preview(&ctx, false);
                         }
@@ -1093,8 +1424,10 @@ impl eframe::App for Desktop {
                     if start {
                         let urls = self.links();
                         if active && !urls.is_empty() {
-                            self.send(json!({"action":"add","urls":urls}));
-                            self.queue.extend(urls);
+                            let urls = self.enqueue(urls);
+                            if !urls.is_empty() {
+                                self.send(json!({"action":"add","urls":urls}));
+                            }
                             self.url.clear();
                             self.schedule_preview(&ctx, false);
                         } else if !urls.is_empty() {
@@ -1378,6 +1711,7 @@ impl eframe::App for Desktop {
                                 ui.label(RichText::new("Queue").strong());
                                 let pages = self.queue.len().div_ceil(3).max(1);
                                 self.queue_page = self.queue_page.min(pages - 1);
+                                let mut run_row = None;
                                 ui.indent("queue-items", |ui| {
                                     for (index, url) in self
                                         .queue
@@ -1386,20 +1720,79 @@ impl eframe::App for Desktop {
                                         .skip(self.queue_page * 3)
                                         .take(3)
                                     {
-                                        if ui
-                                            .add(
-                                                egui::Button::selectable(
-                                                    self.selected == Some(index),
-                                                    format!("{}. {url}", index + 1),
-                                                )
-                                                .truncate(),
+                                        let item = &self.queue_items[url];
+                                        let title = if item.title.is_empty() {
+                                            url
+                                        } else {
+                                            &item.title
+                                        };
+                                        let tip = if item.detail.is_empty() {
+                                            url.clone()
+                                        } else {
+                                            format!("{url}\n{}", item.detail)
+                                        };
+                                        ui.horizontal(|ui| {
+                                            queue_status_mark(ui, item.status, &palette);
+                                            ui.label(
+                                                RichText::new(item.status.label())
+                                                    .color(color(&palette, "text_dim"))
+                                                    .strong(),
                                             )
-                                            .clicked()
-                                        {
-                                            self.selected = Some(index);
-                                        }
+                                            .on_hover_text(&tip);
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button("Copy")
+                                                        .on_hover_text("Copy link")
+                                                        .clicked()
+                                                    {
+                                                        ctx.copy_text(url.clone());
+                                                    }
+                                                    let action =
+                                                        if item.status == QueueStatus::Failed {
+                                                            "Retry"
+                                                        } else {
+                                                            "Download"
+                                                        };
+                                                    if ui
+                                                        .add_enabled(
+                                                            !active,
+                                                            egui::Button::new(action).small(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        run_row = Some(url.clone());
+                                                    }
+                                                    let row = ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(title)
+                                                                    .color(color(&palette, "text")),
+                                                            )
+                                                            .fill(if self.selected == Some(index) {
+                                                                color(&palette, "surface_hi")
+                                                            } else {
+                                                                Color32::TRANSPARENT
+                                                            })
+                                                            .stroke(egui::Stroke::NONE)
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(&tip);
+                                                    if row.clicked() {
+                                                        self.selected = Some(index);
+                                                    }
+                                                    if row.double_clicked() && !active {
+                                                        run_row = Some(url.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
                                     }
                                 });
+                                if let Some(url) = run_row {
+                                    self.start(&ctx, vec![url], false);
+                                }
                                 if pages > 1 {
                                     ui.horizontal(|ui| {
                                         if ui
@@ -1431,11 +1824,14 @@ impl eframe::App for Desktop {
                                                 .take()
                                                 .filter(|index| *index < self.queue.len())
                                             {
-                                                self.queue.remove(index);
+                                                let url = self.queue.remove(index);
+                                                self.queue_items.remove(&url);
                                             }
                                         }
                                         if ui.button("Clear").clicked() {
                                             self.queue.clear();
+                                            self.queue_items.clear();
+                                            self.title_pending.clear();
                                             self.selected = None;
                                         }
                                     });
@@ -1484,7 +1880,7 @@ impl eframe::App for Desktop {
                             }
                         }
                         if self.progress.is_none() && !self.message.is_empty() {
-                            let width = (ui.available_width() - 180.0).max(20.0);
+                            let width = (ui.available_width() - 235.0).max(20.0);
                             ui.allocate_ui_with_layout(
                                 egui::vec2(width, 28.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -1503,12 +1899,26 @@ impl eframe::App for Desktop {
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_enabled_ui(!active && !self.queue.is_empty(), |ui| {
+                            let waiting = self.queue_urls(QueueStatus::pending);
+                            let failed = self.queue_urls(|s| s == QueueStatus::Failed);
+                            ui.add_enabled_ui(!active && !waiting.is_empty(), |ui| {
                                 if primary(ui, "Start queue", &palette, 94.0).clicked() {
-                                    self.start(&ctx, self.queue.clone(), true);
+                                    self.start(&ctx, waiting, true);
                                 }
                             });
-                            ui.label(format!("{} queued", self.queue.len()));
+                            if !failed.is_empty()
+                                && ui
+                                    .add_enabled(
+                                        !active,
+                                        egui::Button::new(format!(
+                                            "Retry failed ({})",
+                                            failed.len()
+                                        )),
+                                    )
+                                    .clicked()
+                            {
+                                self.start(&ctx, failed, true);
+                            }
                         });
                     });
                     if self.panel == Panel::Terminal {
@@ -1525,7 +1935,6 @@ impl eframe::App for Desktop {
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new(&self.log)
-                                                .monospace()
                                                 .size(13.0)
                                                 .color(color(&palette, "text_dim")),
                                         );

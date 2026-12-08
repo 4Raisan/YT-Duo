@@ -2,6 +2,8 @@
 import json
 import sys
 import threading
+from urllib.parse import urlencode, urlsplit
+from urllib.request import urlopen
 
 from ytduo import engine, selector
 from ytduo.config import Settings, read_user_config
@@ -17,14 +19,14 @@ def bootstrap():
 def preview():
     request = json.loads(sys.stdin.readline())
     settings = Settings(
-        socket_timeout=12, download_attempts=1,
+        socket_timeout=5, download_attempts=0,
         cookies_from_browser=request.get("browser"))
     url = request["url"]
     try:
         if not engine.is_host_supported(url):
             result = {"status": "invalid", "message": "Unsupported link"}
         else:
-            info = engine.probe(url, settings)
+            info = engine.probe(url, settings, quick=True)
             formats = info.get("formats") or []
             heights = {mode: sorted(selector.available_heights(formats, mode), reverse=True)
                        for mode in ("best", "efficient", "compat")}
@@ -33,7 +35,7 @@ def preview():
                 audio = True
             except selector.NoSuitableFormat:
                 audio = False
-            result = {"status": "ready", "heights": heights, "audio": audio}
+            result = {"status": "ready", "heights": heights, "audio": audio, "title": info.get("title")}
     except Exception as error:
         failure = engine.failure_info(error)
         category = failure["category"]
@@ -43,7 +45,25 @@ def preview():
     print(json.dumps(result), flush=True)
 
 
+def queue_title():
+    request = json.loads(sys.stdin.readline())
+    url = request["url"]
+    title = None
+    try:
+        if urlsplit(url).hostname in {"youtube.com", "www.youtube.com", "m.youtube.com",
+                                      "music.youtube.com", "youtu.be"}:
+            query = urlencode({"url": url, "format": "json"})
+            with urlopen("https://www.youtube.com/oembed?" + query, timeout=4) as response:
+                title = json.load(response).get("title")
+    except (OSError, ValueError):
+        pass
+    print(json.dumps({"title": title}), flush=True)
+
+
 def main():
+    if sys.argv[1:] == ["--queue-title"]:
+        queue_title()
+        return
     if len(sys.argv) == 4 and sys.argv[1] == "--rust-release":
         from ytduo.native_updates import check_release
         print(json.dumps(check_release(sys.argv[2], sys.argv[3])), flush=True)
