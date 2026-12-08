@@ -1947,7 +1947,7 @@ impl eframe::App for Desktop {
                             RichText::new(format!("v{}", updater::VERSION))
                                 .color(color(&palette, "text_faint")),
                         );
-                        self.updater.draw(ui, &self.root, active);
+                        self.updater.draw(ui, &self.root, active, &palette);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.hyperlink_to(
                                 RichText::new("★ Star on GitHub")
