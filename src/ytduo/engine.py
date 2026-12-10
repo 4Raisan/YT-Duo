@@ -433,6 +433,13 @@ RETRYABLE = (
 )
 
 
+def stream_suffix(label, fmt):
+    """Keep partial files from different format IDs separate."""
+    name = {"Video": "video", "Audio": "audio"}[label]
+    key = hashlib.sha256(str(fmt["format_id"]).encode()).hexdigest()[:16]
+    return f"{name}-{key}"
+
+
 def fetch_stream(url, fmt, outtmpl, label, settings, index=0, emit=None,
                  should_stop=None, transfer=None):
     """Download one selected stream. Returns (filepath, info).
@@ -465,8 +472,8 @@ def fetch_stream(url, fmt, outtmpl, label, settings, index=0, emit=None,
             downloads = info.get("requested_downloads") or []
             path = downloads[0].get("filepath") if downloads else None
             if not path or not os.path.isfile(path):
-                suffix = "video" if label == "Video" else "audio"
-                directory = settings.video_dir if suffix == "video" else settings.audio_dir
+                suffix = stream_suffix(label, fmt)
+                directory = settings.video_dir if label == "Video" else settings.audio_dir
                 path = find_file(directory, info["id"], suffix)
             if not path:
                 raise FileNotFoundError(
@@ -933,7 +940,7 @@ def run_music(url, index, title, formats, settings, emit, should_stop=None):
     emit("probe", {"index": index, "title": title, "video": "Music / audio only",
                    "audio": selector.describe(fmt, True)})
     source, _ = fetch_stream(url, fmt, os.path.join(settings.audio_dir,
-                             "%(id)s_audio.%(ext)s"), "Audio", settings,
+                             f"%(id)s_{stream_suffix('Audio', fmt)}.%(ext)s"), "Audio", settings,
                              index, emit, should_stop, TransferProgress({"Audio": fmt}))
     family = selector.codec_family(selector.acodec_of(fmt))
     extension = "mp3" if settings.audio_format == "mp3" else {
@@ -1025,11 +1032,11 @@ def run_item(url, index, total, settings, emit=None, should_stop=None,
     transfer = TransferProgress({"Video": video_fmt, "Audio": audio_fmt})
     try:
         video_path, _ = fetch_stream(
-            url, video_fmt, os.path.join(settings.video_dir, "%(id)s_video.%(ext)s"),
+            url, video_fmt, os.path.join(settings.video_dir, f"%(id)s_{stream_suffix('Video', video_fmt)}.%(ext)s"),
             "Video", settings, index, emit, should_stop, transfer)
         if audio_fmt:
             audio_path, _ = fetch_stream(
-                url, audio_fmt, os.path.join(settings.audio_dir, "%(id)s_audio.%(ext)s"),
+                url, audio_fmt, os.path.join(settings.audio_dir, f"%(id)s_{stream_suffix('Audio', audio_fmt)}.%(ext)s"),
                 "Audio", settings, index, emit, should_stop, transfer)
 
         report = merge(index, title, video_path, audio_path, video_fmt,
