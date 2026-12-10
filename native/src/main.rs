@@ -1195,6 +1195,14 @@ fn primary(ui: &mut egui::Ui, text: &str, palette: &Value, width: f32) -> egui::
     )
 }
 
+fn retry_button(text: &str, palette: &Value) -> egui::Button<'static> {
+    let danger = color(palette, "danger");
+    egui::Button::new(RichText::new(text.to_owned()).color(danger).strong())
+        .fill(color(palette, "surface_alt"))
+        .stroke(egui::Stroke::new(1.0, danger))
+        .corner_radius(6)
+}
+
 fn label(ui: &mut egui::Ui, text: &str, palette: &Value) {
     ui.add_sized(
         [74.0, 26.0],
@@ -1779,7 +1787,12 @@ impl eframe::App for Desktop {
                                                     if ui
                                                         .add_enabled(
                                                             !active,
-                                                            egui::Button::new(action).small(),
+                                                            if item.status == QueueStatus::Failed {
+                                                                retry_button(action, &palette)
+                                                                    .small()
+                                                            } else {
+                                                                egui::Button::new(action).small()
+                                                            },
                                                         )
                                                         .clicked()
                                                     {
@@ -1931,10 +1944,11 @@ impl eframe::App for Desktop {
                                 && ui
                                     .add_enabled(
                                         !active,
-                                        egui::Button::new(format!(
-                                            "Retry failed ({})",
-                                            failed.len()
-                                        )),
+                                        retry_button(
+                                            &format!("Retry failed ({})", failed.len()),
+                                            &palette,
+                                        )
+                                        .min_size(egui::vec2(0.0, 34.0)),
                                     )
                                     .clicked()
                             {
