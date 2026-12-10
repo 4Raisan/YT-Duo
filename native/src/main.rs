@@ -416,7 +416,8 @@ impl Desktop {
 
     fn enqueue(&mut self, urls: Vec<String>) -> Vec<String> {
         let mut added = Vec::new();
-        if self.split && self.from.range_error(&self.to).is_some()
+        if self.split
+            && self.from.range_error(&self.to).is_some()
             && urls.iter().any(|url| !self.queue_items.contains_key(url))
         {
             self.split_attempted = true;
@@ -448,6 +449,12 @@ impl Desktop {
             added.push(url);
         }
         added
+    }
+
+    fn queue_payload(&self, urls: &[String]) -> Vec<Value> {
+        urls.iter()
+            .map(|url| json!({"url": url, "settings": self.queue_items[url].settings}))
+            .collect()
     }
 
     fn queue_urls(&self, filter: impl Fn(QueueStatus) -> bool) -> Vec<String> {
@@ -575,11 +582,7 @@ impl Desktop {
     }
 
     fn start(&mut self, ctx: &egui::Context, urls: Vec<String>, numbered: bool) {
-        if urls.is_empty()
-            || self.download.is_some()
-            || self.updater.installing
-            || self.output.trim().is_empty()
-        {
+        if urls.is_empty() || self.download.is_some() || self.updater.installing {
             return;
         }
         let mut unique = std::collections::HashSet::new();
@@ -587,17 +590,15 @@ impl Desktop {
             .into_iter()
             .filter(|url| unique.insert(url.clone()))
             .collect();
-        if self.split && self.from.range_error(&self.to).is_some() {
-            self.split_attempted = true;
+        self.enqueue(urls.clone());
+        if urls.iter().any(|url| !self.queue_items.contains_key(url)) {
             return;
         }
         if let Err(error) = self.save() {
             self.message = format!("Could not save preferences. {error}");
             return;
         }
-        let mut settings = self.download_settings();
-        settings["numbered"] = json!(numbered);
-        self.enqueue(urls.clone());
+        let items = self.queue_payload(&urls);
         for url in &urls {
             let item = self.queue_items.get_mut(url).unwrap();
             item.status = QueueStatus::Queued;
@@ -606,7 +607,7 @@ impl Desktop {
         self.download = Some(start_worker(
             self.root.clone(),
             ctx.clone(),
-            json!({"urls": urls, "settings": settings}),
+            json!({"items": items, "settings": {"numbered": numbered}}),
         ));
         self.paused = false;
         if self.panel == Panel::Closed {
@@ -1429,10 +1430,14 @@ impl eframe::App for Desktop {
                         if pill(ui, "+ Queue", false, &palette).clicked() {
                             let urls = self.enqueue(self.links());
                             if active && !urls.is_empty() {
-                                self.send(json!({"action":"add","urls":urls}));
+                                self.send(
+                                    json!({"action":"add","items":self.queue_payload(&urls)}),
+                                );
                             }
-                            self.url.clear();
-                            self.schedule_preview(&ctx, false);
+                            if !urls.is_empty() {
+                                self.url.clear();
+                                self.schedule_preview(&ctx, false);
+                            }
                         }
                     });
                     if start {
@@ -1440,10 +1445,12 @@ impl eframe::App for Desktop {
                         if active && !urls.is_empty() {
                             let urls = self.enqueue(urls);
                             if !urls.is_empty() {
-                                self.send(json!({"action":"add","urls":urls}));
+                                self.send(
+                                    json!({"action":"add","items":self.queue_payload(&urls)}),
+                                );
+                                self.url.clear();
+                                self.schedule_preview(&ctx, false);
                             }
-                            self.url.clear();
-                            self.schedule_preview(&ctx, false);
                         } else if !urls.is_empty() {
                             self.start(&ctx, urls, false);
                             if self.download.is_some() && !self.split {
