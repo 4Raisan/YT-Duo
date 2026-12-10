@@ -552,6 +552,19 @@ impl Desktop {
         }
     }
 
+    fn download_settings(&self) -> Value {
+        json!({
+            "output_dir": self.output, "mode": if self.audio {"best"} else {self.prefs["mode"].as_str().unwrap_or("best")},
+            "max_height": self.prefs["max_height"], "media_type": if self.audio {"audio"} else {"video"},
+            "audio_format": self.prefs["audio_format"].as_str().unwrap_or("original"),
+            "audio_bitrate": self.prefs["audio_bitrate"], "use_archive": self.prefs["use_archive"].as_bool().unwrap_or(true),
+            "cookies_from_browser": self.prefs["cookies_from_browser"],
+            "cookie_fallback": self.prefs["cookie_fallback"].as_str().unwrap_or("brave,chrome")
+                .split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>(),
+            "split_start": self.split.then(|| self.from.timestamp()), "split_end": self.split.then(|| self.to.timestamp())
+        })
+    }
+
     fn start(&mut self, ctx: &egui::Context, urls: Vec<String>, numbered: bool) {
         if urls.is_empty()
             || self.download.is_some()
@@ -573,16 +586,8 @@ impl Desktop {
             self.message = format!("Could not save preferences. {error}");
             return;
         }
-        let settings = json!({
-            "output_dir": self.output, "mode": if self.audio {"best"} else {self.prefs["mode"].as_str().unwrap_or("best")},
-            "max_height": self.prefs["max_height"], "media_type": if self.audio {"audio"} else {"video"},
-            "audio_format": self.prefs["audio_format"].as_str().unwrap_or("original"),
-            "audio_bitrate": self.prefs["audio_bitrate"], "use_archive": self.prefs["use_archive"].as_bool().unwrap_or(true),
-            "cookies_from_browser": self.prefs["cookies_from_browser"], "numbered": numbered,
-            "cookie_fallback": self.prefs["cookie_fallback"].as_str().unwrap_or("brave,chrome")
-                .split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>(),
-            "split_start": self.split.then(|| self.from.timestamp()), "split_end": self.split.then(|| self.to.timestamp())
-        });
+        let mut settings = self.download_settings();
+        settings["numbered"] = json!(numbered);
         self.enqueue(urls.clone());
         for url in &urls {
             let item = self.queue_items.get_mut(url).unwrap();
