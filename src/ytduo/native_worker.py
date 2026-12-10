@@ -116,10 +116,16 @@ def main():
     def emit(event, data):
         print(json.dumps({"event": event, "data": data}, default=str), flush=True)
 
+    def queue_entries(message, defaults):
+        if "items" not in message:
+            return message["urls"]
+        return [(item["url"], defaults.replace(**item["settings"]))
+                for item in message["items"]]
+
     try:
         request = json.loads(stream.readline())
         settings = Settings(**request["settings"])
-        urls = request["urls"]
+        urls = queue_entries(request, settings)
     except (ValueError, TypeError, KeyError) as error:
         emit("worker_error", {"reason": engine.classify_error(error)})
         return
@@ -152,8 +158,9 @@ def main():
                 elif action == "resume":
                     bridge.request_resume()
                 elif action == "add":
+                    items = queue_entries(command, settings)
                     with pending_lock:
-                        pending.extend(command["urls"])
+                        pending.extend(items)
                 elif action == "confirm":
                     with confirmation:
                         answers.append(command["approved"])
