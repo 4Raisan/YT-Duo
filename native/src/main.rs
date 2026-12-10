@@ -131,6 +131,7 @@ impl QueueStatus {
 
 #[derive(Default)]
 struct QueueItem {
+    settings: Value,
     title: String,
     status: QueueStatus,
     detail: String,
@@ -415,6 +416,13 @@ impl Desktop {
 
     fn enqueue(&mut self, urls: Vec<String>) -> Vec<String> {
         let mut added = Vec::new();
+        if self.split && self.from.range_error(&self.to).is_some()
+            && urls.iter().any(|url| !self.queue_items.contains_key(url))
+        {
+            self.split_attempted = true;
+            return added;
+        }
+        let settings = self.download_settings();
         for url in urls {
             if self.queue_items.contains_key(&url) {
                 continue;
@@ -432,6 +440,7 @@ impl Desktop {
             self.queue_items.insert(
                 url.clone(),
                 QueueItem {
+                    settings: settings.clone(),
                     title,
                     ..QueueItem::default()
                 },
