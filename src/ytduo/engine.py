@@ -1060,6 +1060,8 @@ def run_batch(urls, settings, emit=None, should_stop=None, take_more=None,
     ``should_stop`` is an optional callable polled between items *and*
     between chunks of each download, so a GUI can cancel promptly.
 
+    Items may also be (URL, Settings) pairs for per-item download options.
+
     ``take_more`` makes the run a *live* queue: after each item it is called
     and may return further URLs, which are downloaded before the batch ends.
     That is what lets someone paste another link while a download is already
@@ -1086,11 +1088,15 @@ def run_batch(urls, settings, emit=None, should_stop=None, take_more=None,
             cancelled = True
             break
 
-        url = queue.pop(0)
+        entry = queue.pop(0)
+        url, chosen = entry if isinstance(entry, tuple) else (entry, settings)
         position += 1
 
-        item_settings = settings.replace(numbered=queue_mode if settings.numbered is None else settings.numbered)
+        item_settings = chosen.replace(
+            numbered=queue_mode if chosen.numbered is None else chosen.numbered)
         try:
+            if chosen is not settings:
+                item_settings.ensure_dirs()
             report = run_with_cookie_fallback(url, position, total, item_settings, emit,
                                               should_stop, confirm_redownload)
             if report.get("skipped") is True:
