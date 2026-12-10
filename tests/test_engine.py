@@ -862,3 +862,14 @@ class DefaultBrowserRecovery(unittest.TestCase):
         self.assertEqual(result["path"], "finished.mp4")
         self.assertEqual([call.args[3].cookies_from_browser for call in run.call_args_list],
                          [None, "brave", "chrome"])
+
+
+class StreamIdentity(unittest.TestCase):
+    def test_temporary_streams_separate_quality_variants(self):
+        first = {"format_id": "1080p/variant"}
+        second = {"format_id": "720p/variant"}
+        video = engine.stream_suffix("Video", first)
+        self.assertNotEqual(video, engine.stream_suffix("Video", second))
+        self.assertNotEqual(video, engine.stream_suffix("Audio", first))
+        self.assertNotIn("/", video)
+        self.assertEqual(video, engine.stream_suffix("Video", dict(first)))
