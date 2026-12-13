@@ -172,6 +172,11 @@ impl Updater {
             return None;
         }
         self.installing = false;
+        #[cfg(feature = "update-review")]
+        if result["review_complete"] == true {
+            self.state = json!({"status":"review_complete"});
+            return None;
+        }
         if self.transfer.cancelling || result["cancelled"] == true {
             if let Some(path) = result["path"].as_str().map(Path::new) {
                 let _ = std::fs::remove_file(path);
@@ -237,6 +242,10 @@ impl Updater {
             Some("downloaded") => {
                 ui.label("Portable update downloaded")
                     .on_hover_text(self.state["path"].as_str().unwrap_or_default());
+            }
+            #[cfg(feature = "update-review")]
+            Some("review_complete") => {
+                ui.label("Preview complete · no installer launched");
             }
             Some("checking") => {
                 ui.label("Checking for updates…");
@@ -347,6 +356,12 @@ fn size_label(bytes: u64) -> String {
 }
 
 fn request(ctx: &egui::Context, root: &Path, args: &[&str]) -> UpdateJob {
+    #[cfg(feature = "update-review")]
+    if let Some(case) =
+        std::env::args().find_map(|arg| arg.strip_prefix("--review-updates=").map(str::to_owned))
+    {
+        return review_request(ctx, &case, args[0]);
+    }
     let mut command = super::worker_command(root);
     let staging = matches!(
         args.first().copied(),
@@ -408,4 +423,67 @@ pub fn launch_verified_setup(path: &Path) -> std::io::Result<()> {
         .args(["/VERYSILENT", "/SP-", "/NORESTART"])
         .spawn()?;
     Ok(())
+}
+
+#[cfg(feature = "update-review")]
+fn review_request(ctx: &egui::Context, case: &str, action: &str) -> UpdateJob {
+    let (send, events) = mpsc::channel();
+    let (controls, commands) = mpsc::channel();
+    let ctx = ctx.clone();
+    let (case, action) = (case.to_owned(), action.to_owned());
+    thread::spawn(move || {
+        let emit = |value| {
+            let open = send.send(value).is_ok();
+            ctx.request_repaint();
+            open
+        };
+        let size = match case.as_str() {
+            "app" => 61_000_000,
+            "large" => 13_500_000,
+            _ => 3_250_000,
+        };
+        match action.as_str() {
+            "--rust-release" => {
+                let state = if case == "app" {
+                    json!({"status":"available","latest":"4.8.4","size":size})
+                } else {
+                    json!({"status":"current"})
+                };
+                emit(state);
+            }
+            "--check-downloader" => {
+                emit(
+                    json!({"status":"available","current":"2026.08.19","latest":"2026.12.12","size":size}),
+                );
+            }
+            _ => {
+                let mut paused = false;
+                let mut progress = 0;
+                while progress < 50 {
+                    match commands.recv_timeout(std::time::Duration::from_millis(180)) {
+                        Ok("cancel") => {
+                            emit(json!({"cancelled":true}));
+                            return;
+                        }
+                        Ok("pause") => paused = true,
+                        Ok("resume") => paused = false,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        _ => {}
+                    }
+                    if !paused {
+                        progress += 1;
+                        if !emit(json!({"progress":size*progress/50,"total":size})) {
+                            return;
+                        }
+                    }
+                }
+                if case == "app" {
+                    emit(json!({"review_complete":true}));
+                } else {
+                    emit(json!({"status":"current","current":"2026.12.12"}));
+                }
+            }
+        }
+    });
+    UpdateJob { events, controls }
 }

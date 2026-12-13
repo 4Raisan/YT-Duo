@@ -3,6 +3,9 @@ name = "ytduo-desktop"
 version = "4.8.3"
 edition = "2024"
 
+[features]
+update-review = []
+
 [dependencies]
 eframe = { version = "=0.35.0", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
 serde = { version = "1", features = ["derive"] }
