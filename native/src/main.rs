@@ -582,7 +582,11 @@ impl Desktop {
     }
 
     fn start(&mut self, ctx: &egui::Context, urls: Vec<String>, numbered: bool) {
-        if urls.is_empty() || self.download.is_some() || self.updater.installing {
+        if urls.is_empty()
+            || self.download.is_some()
+            || self.updater.installing
+            || self.updater.updating_downloader
+        {
             return;
         }
         let mut unique = std::collections::HashSet::new();
@@ -1217,6 +1221,11 @@ impl eframe::App for Desktop {
         self.events();
         if let Some(result) = self.updater.poll() {
             match result {
+                Ok(path) if !self.updater.installed => {
+                    if let Some(folder) = path.parent() {
+                        let _ = Command::new("explorer.exe").arg(folder).spawn();
+                    }
+                }
                 Ok(path) => match self
                     .save()
                     .and_then(|()| updater::launch_verified_setup(&path))

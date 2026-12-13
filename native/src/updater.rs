@@ -13,14 +13,122 @@ struct UpdateJob {
     controls: Sender<&'static str>,
 }
 
+const AUTO_UPDATE_LIMIT: u64 = 11_000_000;
+
+#[derive(Default)]
+struct Transfer {
+    sample: Option<(u64, u64, std::time::Instant)>,
+    bytes_per_second: f64,
+    paused: bool,
+    cancelling: bool,
+}
+
+impl Transfer {
+    fn update(&mut self, received: u64, total: u64) {
+        let now = std::time::Instant::now();
+        if let Some((previous, _, time)) = self.sample {
+            let seconds = now.duration_since(time).as_secs_f64();
+            if received > previous && seconds > 0.0 {
+                self.bytes_per_second = (received - previous) as f64 / seconds;
+            }
+        }
+        self.sample = Some((received, total, now));
+    }
+
+    fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        job: &UpdateJob,
+        title: &str,
+        expected: u64,
+        palette: &Value,
+    ) {
+        let (received, total) = self
+            .sample
+            .map_or((0, expected), |(bytes, total, _)| (bytes, total));
+        let fraction = if total == 0 {
+            0.0
+        } else {
+            (received as f32 / total as f32).clamp(0.0, 1.0)
+        };
+        let label = if self.cancelling {
+            "Cancelling…".to_owned()
+        } else if self.paused {
+            "Paused".to_owned()
+        } else if total > 0 && received >= total {
+            "Verifying update…".to_owned()
+        } else {
+            format!("{title}… {:.1} MB/s", self.bytes_per_second / 1_000_000.0)
+        };
+        let (bar, _) = ui.allocate_exact_size(egui::vec2(265.0, 24.0), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(bar, 6, super::color(palette, "track"));
+        let fill =
+            egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fraction, bar.height()));
+        if fill.width() > 0.0 {
+            painter.rect_filled(fill, 6, super::color(palette, "accent"));
+        }
+        let paint_label = |painter: egui::Painter, ink| {
+            painter.text(
+                bar.center(),
+                egui::Align2::CENTER_CENTER,
+                &label,
+                egui::FontId::proportional(12.0),
+                ink,
+            );
+        };
+        paint_label(painter.clone(), super::color(palette, "text"));
+        if fill.width() > 0.0 {
+            paint_label(
+                painter.with_clip_rect(fill),
+                super::color(palette, "accent_text"),
+            );
+        }
+        ui.label(size_label(total)).on_hover_text(format!(
+            "{} of {} downloaded",
+            size_label(received),
+            size_label(total)
+        ));
+        let (icon, hint, action) = if self.paused {
+            ("▶", "Resume update", "resume")
+        } else {
+            ("Ⅱ", "Pause update", "pause")
+        };
+        if super::compact_control(
+            ui,
+            icon,
+            hint,
+            24.0,
+            !self.cancelling && received < total,
+            palette,
+        )
+        .clicked()
+            && job.controls.send(action).is_ok()
+        {
+            self.paused = !self.paused;
+            self.sample = self
+                .sample
+                .map(|(bytes, total, _)| (bytes, total, std::time::Instant::now()));
+        }
+        if super::compact_control(ui, "×", "Cancel update", 24.0, !self.cancelling, palette)
+            .clicked()
+        {
+            self.cancelling = true;
+            let _ = job.controls.send("cancel");
+        }
+    }
+}
+
 pub struct Updater {
     state: Value,
     job: Option<UpdateJob>,
-    installed: bool,
+    downloader: Value,
+    downloader_job: Option<UpdateJob>,
+    pub updating_downloader: bool,
+    pub installed: bool,
     pub installing: bool,
-    progress: Option<(u64, u64)>,
-    paused: bool,
-    cancelling: bool,
+    transfer: Transfer,
+    auto_download: bool,
 }
 
 impl Updater {
@@ -34,40 +142,37 @@ impl Updater {
         Self {
             state: json!({"status":"checking"}),
             job: Some(request(ctx, root, &["--rust-release", VERSION, edition])),
+            downloader: Value::Null,
+            downloader_job: None,
+            updating_downloader: false,
             installed,
             installing: false,
-            progress: None,
-            paused: false,
-            cancelling: false,
+            transfer: Transfer::default(),
+            auto_download: true,
         }
     }
 
     pub fn poll(&mut self) -> Option<Result<PathBuf, String>> {
-        let job = self.job.as_ref()?;
-        let result = loop {
-            match job.events.try_recv() {
-                Ok(event) => {
-                    if let (Some(bytes), Some(total)) =
-                        (event["progress"].as_u64(), event["total"].as_u64())
-                        && total > 0
-                    {
-                        self.progress = Some((bytes, total));
-                        continue;
-                    }
-                    break event;
-                }
-                Err(mpsc::TryRecvError::Empty) => return None,
-                Err(mpsc::TryRecvError::Disconnected) => break json!({"status":"offline"}),
+        if let Some(result) = poll_job(&mut self.downloader_job, &mut self.transfer) {
+            if self.updating_downloader && (self.transfer.cancelling || result["cancelled"] == true)
+            {
+                self.auto_download = false;
+            } else {
+                self.downloader = if result["error"].is_string() {
+                    json!({"status":"error","error":result["error"]})
+                } else {
+                    result
+                };
             }
-        };
-        self.job = None;
+            self.updating_downloader = false;
+        }
+        let result = poll_job(&mut self.job, &mut self.transfer)?;
         if !self.installing {
             self.state = result;
             return None;
         }
         self.installing = false;
-        self.paused = false;
-        if std::mem::take(&mut self.cancelling) || result["cancelled"] == true {
+        if self.transfer.cancelling || result["cancelled"] == true {
             if let Some(path) = result["path"].as_str().map(Path::new) {
                 let _ = std::fs::remove_file(path);
                 if let Some(folder) = path.parent() {
@@ -76,123 +181,165 @@ impl Updater {
             }
             return None;
         }
+        if !self.installed
+            && let Some(path) = result["path"].as_str()
+        {
+            self.state = json!({"status":"downloaded","path":path});
+        }
         Some(result["path"].as_str().map(PathBuf::from).ok_or_else(|| {
             result["error"]
                 .as_str()
-                .unwrap_or("Could not prepare the installer.")
+                .unwrap_or("Could not prepare the app update.")
                 .to_owned()
         }))
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui, root: &Path, busy: bool, palette: &Value) {
-        let status = self.state["status"].as_str().unwrap_or("offline");
-        let expected = self.state["size"].as_u64().filter(|size| *size > 0);
-        let accent = super::color(palette, "accent");
-        let accent_text = super::color(palette, "accent_text");
-        if status == "available" && !self.installing {
-            let latest = self.state["latest"].as_str().unwrap_or_default();
-            let label = expected.map_or_else(
-                || format!("Update v{latest} · size unavailable"),
-                |size| format!("Get Update · v{latest} · {}", size_label(size)),
-            );
-            let button = ui.add_enabled(
-                !busy && expected.is_some(),
-                egui::Button::new(egui::RichText::new(label).color(accent_text))
-                    .fill(accent)
-                    .stroke(egui::Stroke::new(1.0, accent))
-                    .corner_radius(6)
-                    .min_size(egui::vec2(0.0, 26.0)),
-            );
-            if button.clicked() {
-                if self.installed {
-                    self.job = Some(request(
-                        ui.ctx(),
-                        root,
-                        &["--stage-rust-setup", VERSION, latest],
-                    ));
-                    self.progress = None;
+        match self.state["status"].as_str() {
+            Some("available") => {
+                let size = self.state["size"].as_u64().unwrap_or_default();
+                if self.installing {
+                    if let Some(job) = &self.job {
+                        self.transfer
+                            .draw(ui, job, "Downloading update", size, palette);
+                    }
+                    return;
+                }
+                let latest = self.state["latest"].as_str().unwrap_or_default();
+                let button = egui::Button::new(
+                    egui::RichText::new(format!("Get Update · v{latest}"))
+                        .color(super::color(palette, "accent_text")),
+                )
+                .fill(super::color(palette, "accent"))
+                .corner_radius(6)
+                .min_size(egui::vec2(0.0, 26.0));
+                if ui.add_enabled(!busy && size > 0, button).clicked() {
+                    let command = if self.installed {
+                        "--stage-rust-setup"
+                    } else {
+                        "--stage-rust-portable"
+                    };
+                    self.job = Some(request(ui.ctx(), root, &[command, VERSION, latest]));
+                    self.transfer = Transfer::default();
                     self.installing = true;
-                } else if let Some(url) = self.state["url"].as_str().filter(|value| {
-                    value.starts_with("https://github.com/4Raisan/YT-Duo/releases/download/")
-                }) {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+                if size > 0 {
+                    ui.label(size_label(size));
                 }
             }
-        } else if self.installing {
-            let (received, total) = self.progress.unwrap_or((0, expected.unwrap_or(1)));
-            let fraction = (received as f32 / total as f32).clamp(0.0, 1.0);
-            let label = if self.cancelling {
-                "Cancelling…".to_owned()
-            } else if self.paused {
-                format!("Paused · {:.0}% · {}", fraction * 100.0, size_label(total))
-            } else if received >= total {
-                "Verifying update…".to_owned()
-            } else {
-                format!(
-                    "{:.0}% · {} / {}",
-                    fraction * 100.0,
-                    size_label(received),
-                    size_label(total)
-                )
-            };
-            let (bar, _) = ui.allocate_exact_size(egui::vec2(205.0, 24.0), egui::Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(bar, 6, super::color(palette, "track"));
-            let fill = egui::Rect::from_min_size(
-                bar.min,
-                egui::vec2(bar.width() * fraction, bar.height()),
-            );
-            if fill.width() > 0.0 {
-                painter.rect_filled(fill, 6, accent);
-            }
-            let paint_label = |painter: egui::Painter, ink| {
-                painter.text(
-                    bar.center(),
-                    egui::Align2::CENTER_CENTER,
-                    &label,
-                    egui::FontId::proportional(12.0),
-                    ink,
-                );
-            };
-            paint_label(painter.clone(), super::color(palette, "text"));
-            if fill.width() > 0.0 {
-                paint_label(painter.with_clip_rect(fill), accent_text);
-            }
-            if let Some(job) = &self.job {
-                let (icon, label, action) = if self.paused {
-                    ("▶", "Resume update", "resume")
-                } else {
-                    ("Ⅱ", "Pause update", "pause")
-                };
-                if super::compact_control(
-                    ui,
-                    icon,
-                    label,
-                    24.0,
-                    !self.cancelling && received < total,
-                    palette,
-                )
-                .clicked()
-                    && job.controls.send(action).is_ok()
-                {
-                    self.paused = !self.paused;
+            Some("current" | "unpublished") => {
+                if self.downloader.is_null() {
+                    self.downloader = json!({"status":"checking"});
+                    self.downloader_job = Some(request(ui.ctx(), root, &["--check-downloader"]));
                 }
-                if super::compact_control(ui, "×", "Cancel update", 24.0, !self.cancelling, palette)
-                    .clicked()
-                {
-                    self.cancelling = true;
-                    let _ = job.controls.send("cancel");
-                }
+                self.draw_downloader(ui, root, busy, palette);
             }
-        } else {
-            ui.label(match status {
-                "checking" => "Checking for updates…",
-                "current" => "Up to date",
-                "unpublished" => "Rust release unpublished",
-                _ => "Update check unavailable",
-            });
+            Some("downloaded") => {
+                ui.label("Portable update downloaded")
+                    .on_hover_text(self.state["path"].as_str().unwrap_or_default());
+            }
+            Some("checking") => {
+                ui.label("Checking for updates…");
+            }
+            _ => {
+                ui.label("App update check unavailable");
+            }
         }
     }
+
+    fn draw_downloader(&mut self, ui: &mut egui::Ui, root: &Path, busy: bool, palette: &Value) {
+        let size = self.downloader["size"].as_u64().unwrap_or_default();
+        if self.updating_downloader {
+            if let Some(job) = &self.downloader_job {
+                self.transfer
+                    .draw(ui, job, "Download Usability Update", size, palette);
+            }
+            return;
+        }
+        match self.downloader["status"].as_str() {
+            Some("available") if size > 0 => {
+                let latest = self.downloader["latest"].as_str().unwrap_or_default();
+                let automatic = self.auto_download && size <= AUTO_UPDATE_LIMIT;
+                let clicked = if automatic {
+                    if busy {
+                        ui.label("Usability update will start after downloads");
+                    }
+                    false
+                } else {
+                    let danger = super::color(palette, "danger");
+                    let clicked = ui
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(
+                                egui::RichText::new("Get-Usability-Update !")
+                                    .color(danger)
+                                    .strong(),
+                            )
+                            .fill(super::color(palette, "surface_alt"))
+                            .stroke(egui::Stroke::new(1.0, danger))
+                            .corner_radius(6),
+                        )
+                        .on_hover_text(format!("yt-dlp {latest} and its YouTube helper"))
+                        .clicked();
+                    ui.label(size_label(size));
+                    clicked
+                };
+                if !busy && (automatic || clicked) {
+                    self.downloader_job = Some(request(
+                        ui.ctx(),
+                        root,
+                        &["--update-downloader", latest, &size.to_string()],
+                    ));
+                    self.transfer = Transfer::default();
+                    self.updating_downloader = true;
+                }
+            }
+            Some("current") => {
+                ui.label("Up to date").on_hover_text(format!(
+                    "yt-dlp {}",
+                    self.downloader["current"].as_str().unwrap_or_default()
+                ));
+            }
+            Some("checking") => {
+                ui.label("Checking usability updates…");
+            }
+            _ => {
+                if ui
+                    .button("Check usability update")
+                    .on_hover_text(
+                        self.downloader["error"]
+                            .as_str()
+                            .unwrap_or("Usability update unavailable"),
+                    )
+                    .clicked()
+                {
+                    self.downloader = json!({"status":"checking"});
+                    self.downloader_job = Some(request(ui.ctx(), root, &["--check-downloader"]));
+                }
+            }
+        }
+    }
+}
+
+fn poll_job(slot: &mut Option<UpdateJob>, transfer: &mut Transfer) -> Option<Value> {
+    let job = slot.as_ref()?;
+    let result = loop {
+        match job.events.try_recv() {
+            Ok(event) => {
+                if let (Some(bytes), Some(total)) =
+                    (event["progress"].as_u64(), event["total"].as_u64())
+                {
+                    transfer.update(bytes, total);
+                    continue;
+                }
+                break event;
+            }
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => break json!({"status":"offline"}),
+        }
+    };
+    *slot = None;
+    Some(result)
 }
 
 fn size_label(bytes: u64) -> String {
@@ -201,7 +348,10 @@ fn size_label(bytes: u64) -> String {
 
 fn request(ctx: &egui::Context, root: &Path, args: &[&str]) -> UpdateJob {
     let mut command = super::worker_command(root);
-    let staging = args.first() == Some(&"--stage-rust-setup");
+    let staging = matches!(
+        args.first().copied(),
+        Some("--stage-rust-setup" | "--stage-rust-portable" | "--update-downloader")
+    );
     command
         .args(args)
         .stdin(if staging {
