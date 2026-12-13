@@ -154,10 +154,11 @@ impl Updater {
 
     pub fn poll(&mut self) -> Option<Result<PathBuf, String>> {
         if let Some(result) = poll_job(&mut self.downloader_job, &mut self.transfer) {
-            if self.updating_downloader && (self.transfer.cancelling || result["cancelled"] == true)
-            {
+            let cancelled = self.transfer.cancelling || result["cancelled"] == true;
+            if self.updating_downloader && (cancelled || result["status"] != "current") {
                 self.auto_download = false;
-            } else {
+            }
+            if !self.updating_downloader || !cancelled {
                 self.downloader = if result["error"].is_string() {
                     json!({"status":"error","error":result["error"]})
                 } else {
@@ -313,13 +314,18 @@ impl Updater {
                 ui.label("Checking usability updates…");
             }
             _ => {
+                let reason = self.downloader["error"]
+                    .as_str()
+                    .unwrap_or("The usability updater did not return a result.");
+                let danger = super::color(palette, "danger");
+                ui.add_sized(
+                    [210.0, 24.0],
+                    egui::Label::new(egui::RichText::new(reason).color(danger)).truncate(),
+                )
+                .on_hover_text(reason);
                 if ui
-                    .button("Check usability update")
-                    .on_hover_text(
-                        self.downloader["error"]
-                            .as_str()
-                            .unwrap_or("Usability update unavailable"),
-                    )
+                    .add_enabled(!busy, egui::Button::new("Retry check"))
+                    .on_hover_text("Check for a usability update again.")
                     .clicked()
                 {
                     self.downloader = json!({"status":"checking"});

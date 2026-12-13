@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import time
 import uuid
@@ -51,9 +52,20 @@ def activate():
 
 def listing(name, version=None):
     suffix = f"/{version}" if version else ""
-    with urllib.request.urlopen(f"https://pypi.org/pypi/{name}{suffix}/json",
-                                context=tls_context(), timeout=12) as response:
-        return json.load(response)
+    url = f"https://pypi.org/pypi/{name}{suffix}/json"
+    context = tls_context()
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, context=context, timeout=6) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            error.close()
+            if attempt == 2 or (error.code != 429 and not 500 <= error.code < 600):
+                raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt == 2:
+                raise
+        time.sleep(0.25 * (attempt + 1))
 
 
 def candidate():
