@@ -36,6 +36,8 @@ def compatible_release(releases, edition):
         names = [f"YT-Duo-{latest}-Rust-{suffix}"]
         if version >= (4, 8, 0):
             names.insert(0, f"YT-Duo-{latest}-{suffix}")
+            if edition == "portable":
+                names.insert(0, f"YT-Duo-{latest}-Windows-Portable.exe")
         for name in names:
             url = f"{REPO_URL}/releases/download/v{latest}/{name}"
             asset = next((item for item in release.get("assets", ())
@@ -64,11 +66,11 @@ class UpdateCancelled(Exception):
     pass
 
 
-def stage_setup(current, latest, client=None, *, progress=None, checkpoint=None):
+def stage_setup(current, latest, client=None, *, progress=None, checkpoint=None, edition="installed"):
     check = checkpoint or (lambda: None)
     check()
     client = client or opener()
-    match = compatible_release(fetch_releases(client), "installed")
+    match = compatible_release(fetch_releases(client), edition)
     if match is None or match[1] != latest or match[0] <= version_parts(current):
         raise ValueError("No newer matching Rust installer was found.")
     _, _, asset = match

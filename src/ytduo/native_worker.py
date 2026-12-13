@@ -1,9 +1,19 @@
 """JSON-lines worker for the native frontend. The Tk UI is never imported."""
 import json
 import sys
+import subprocess
+import zipfile
 import threading
 from urllib.parse import urlencode, urlsplit
 from urllib.request import urlopen
+
+from ytduo import downloader_updates
+
+if len(sys.argv) == 3 and sys.argv[1] == "--validate-downloader":
+    downloader_updates.validate(sys.argv[2])
+    raise SystemExit(0)
+
+downloader_updates.activate()
 
 from ytduo import engine, selector
 from ytduo.config import Settings, read_user_config
@@ -61,6 +71,15 @@ def queue_title():
 
 
 def main():
+    if sys.argv[1:] == ["--check-downloader"]:
+        try:
+            result = downloader_updates.check()
+        except (OSError, ValueError, KeyError, StopIteration, TypeError, zipfile.BadZipFile,
+                subprocess.TimeoutExpired) as error:
+            result = {"status": "error", "error": str(error)}
+        print(json.dumps(result), flush=True)
+        return
+
     if sys.argv[1:] == ["--queue-title"]:
         queue_title()
         return
@@ -68,7 +87,9 @@ def main():
         from ytduo.native_updates import check_release
         print(json.dumps(check_release(sys.argv[2], sys.argv[3])), flush=True)
         return
-    if len(sys.argv) == 4 and sys.argv[1] == "--stage-rust-setup":
+    if len(sys.argv) == 4 and sys.argv[1] in (
+        "--stage-rust-setup", "--stage-rust-portable", "--update-downloader"
+    ):
         from ytduo.native_updates import UpdateCancelled, stage_setup
 
         condition = threading.Condition()
@@ -98,11 +119,17 @@ def main():
 
         threading.Thread(target=controls, daemon=True).start()
         try:
-            result = {"path": stage_setup(sys.argv[2], sys.argv[3], progress=report,
-                                          checkpoint=checkpoint)}
+            if sys.argv[1] == "--update-downloader":
+                result = downloader_updates.install(sys.argv[2], int(sys.argv[3]),
+                                                    progress=report, checkpoint=checkpoint)
+            else:
+                edition = "portable" if sys.argv[1] == "--stage-rust-portable" else "installed"
+                result = {"path": stage_setup(sys.argv[2], sys.argv[3], progress=report,
+                                              checkpoint=checkpoint, edition=edition)}
         except UpdateCancelled:
             result = {"cancelled": True}
-        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        except (OSError, ValueError, TypeError, KeyError, AttributeError,
+                StopIteration, zipfile.BadZipFile, subprocess.TimeoutExpired) as error:
             result = {"error": str(error)}
         print(json.dumps(result), flush=True)
         return
