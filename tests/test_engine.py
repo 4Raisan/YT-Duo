@@ -873,3 +873,26 @@ class StreamIdentity(unittest.TestCase):
         self.assertNotEqual(video, engine.stream_suffix("Audio", first))
         self.assertNotIn("/", video)
         self.assertEqual(video, engine.stream_suffix("Video", dict(first)))
+
+
+class MixedQueueSettings(TempWorkspace):
+    def test_initial_live_append_and_retry_keep_each_resolution(self):
+        batch = self.settings.replace(max_height=720, sleep_interval=0)
+        first = ("first", batch.replace(max_height=1080))
+        second = ("second", batch.replace(max_height=720))
+        selections = []
+
+        def download(url, index, total, options, *args):
+            selections.append((url, options.max_height))
+            if len(selections) == 1:
+                raise engine.MergeError("interrupted merge")
+            return {"path": "verified.mp4"}
+
+        with mock.patch.object(engine, "run_with_cookie_fallback", side_effect=download):
+            added = iter([[second], []])
+            run = engine.run_batch([first], batch, take_more=lambda: next(added, []))
+            retry = engine.run_batch([first], batch)
+        self.assertEqual(run["failed"], 1)
+        self.assertEqual(run["completed"], 1)
+        self.assertEqual(retry["completed"], 1)
+        self.assertEqual(selections, [("first", 1080), ("second", 720), ("first", 1080)])
