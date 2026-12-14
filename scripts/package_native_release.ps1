@@ -50,4 +50,10 @@ $setup = Join-Path $destination "YT-Duo-$version-Setup.exe"
 @($zip,$portableExe,$setup) | ForEach-Object {
     "$((Get-FileHash -LiteralPath $_).Hash.ToLowerInvariant())  $(Split-Path $_ -Leaf)"
 } | Set-Content -LiteralPath (Join-Path $destination "SHA256SUMS.txt") -Encoding ascii
+# Keep a local copy of the verified Windows packages alongside the download guide.
+$localReleases = Join-Path $root "Releases/windows"
+New-Item -ItemType Directory $localReleases -Force | Out-Null
+foreach ($package in @($zip, $portableExe, $setup)) {
+    Copy-Item -LiteralPath $package -Destination $localReleases -Force
+}
 $destination

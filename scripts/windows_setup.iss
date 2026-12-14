@@ -44,4 +44,4 @@ Name: "{group}\YT-Duo"; Filename: "{app}\YT-Duo.exe"
 Name: "{autodesktop}\YT-Duo"; Filename: "{app}\YT-Duo.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\YT-Duo.exe"; Description: "Launch YT-Duo"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\YT-Duo.exe"; Description: "Open YT-Duo"; Flags: postinstall nowait skipifsilent
