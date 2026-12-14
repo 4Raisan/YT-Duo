@@ -599,8 +599,10 @@ impl Desktop {
             return;
         }
         if let Err(error) = self.save() {
-            self.message = format!("Could not save preferences. {error}");
-            return;
+            self.note(&format!(
+                "Could not save preferences to {}. {error} This download will use the current settings.",
+                self.preferences.display()
+            ));
         }
         let items = self.queue_payload(&urls);
         for url in &urls {
@@ -1922,27 +1924,9 @@ impl eframe::App for Desktop {
                                 self.message = "Stopping…".into();
                             }
                         }
-                        if self.progress.is_none() && !self.message.is_empty() {
-                            let width = (ui.available_width() - 235.0).max(20.0);
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(width, 28.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.set_width(width);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&self.message)
-                                                .color(color(&palette, "text_dim")),
-                                        )
-                                        .halign(egui::Align::Min)
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(&self.message);
-                                },
-                            );
-                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let waiting = self.queue_urls(QueueStatus::pending);
+                            let waiting_count = waiting.len();
                             let failed = self.queue_urls(|s| s == QueueStatus::Failed);
                             ui.add_enabled_ui(!active && !waiting.is_empty(), |ui| {
                                 if primary(ui, "Start queue", &palette, 94.0).clicked() {
@@ -1962,6 +1946,32 @@ impl eframe::App for Desktop {
                                     .clicked()
                             {
                                 self.start(&ctx, failed, true);
+                            }
+                            if waiting_count > 0
+                                && pill(ui, &format!("{waiting_count} queued"), false, &palette)
+                                    .on_hover_text("Show the download queue")
+                                    .clicked()
+                            {
+                                self.panel = Panel::Options;
+                            }
+                            if self.progress.is_none() && !self.message.is_empty() {
+                                let width = ui.available_width().max(0.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(width, 28.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_width(width);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&self.message)
+                                                    .color(color(&palette, "text_dim")),
+                                            )
+                                            .halign(egui::Align::Min)
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&self.message);
+                                    },
+                                );
                             }
                         });
                     });
