@@ -181,9 +181,13 @@ def install(expected_version, expected_size, *, progress, checkpoint):
         command = [sys.executable]
         if not getattr(sys, "frozen", False):
             command.extend(["-m", "ytduo.native_worker"])
-        result = subprocess.run(command + ["--validate-downloader", str(bundle)],
-                                capture_output=True, timeout=30,
-                                creationflags=0x08000000 if os.name == "nt" else 0)
+        try:
+            # The worker's stdin is reserved for the desktop's update controls.
+            result = subprocess.run(command + ["--validate-downloader", str(bundle)],
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                                    creationflags=0x08000000 if os.name == "nt" else 0)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError("Usability update verification timed out. The existing engine is still available.") from error
         if result.returncode:
             raise ValueError("The downloaded engine failed its compatibility check.")
         checkpoint()

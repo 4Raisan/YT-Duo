@@ -1,4 +1,8 @@
 import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
 import urllib.error
 import unittest
 from unittest import mock
@@ -32,3 +36,30 @@ class DownloaderListingTests(unittest.TestCase):
             downloader_updates.listing("yt-dlp-ejs", "0.0.0")
         open_url.assert_called_once()
         sleep.assert_not_called()
+
+
+class DownloaderInstallTests(unittest.TestCase):
+    def test_verifier_does_not_inherit_update_controls(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with mock.patch.multiple(
+                downloader_updates,
+                candidate=mock.Mock(return_value=("2026.8.19", "2026.12.12", {})),
+                update_plan=mock.Mock(return_value=[]),
+                cache=mock.Mock(return_value=root),
+            ), mock.patch.object(downloader_updates.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                result = downloader_updates.install(
+                    "2026.12.12", 0, progress=mock.Mock(), checkpoint=mock.Mock()
+                )
+                self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+                self.assertEqual(result["current"], "2026.12.12")
+                marker = json.loads((root / "current.json").read_text())
+                self.assertTrue((root / marker["directory"]).is_dir())
+
+                run.side_effect = subprocess.TimeoutExpired("verifier", 30)
+                with self.assertRaisesRegex(ValueError, "existing engine is still available"):
+                    downloader_updates.install(
+                        "2026.12.12", 0, progress=mock.Mock(), checkpoint=mock.Mock()
+                    )
+                self.assertEqual(json.loads((root / "current.json").read_text()), marker)
