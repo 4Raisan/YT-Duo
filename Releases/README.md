@@ -2,13 +2,13 @@
 
 | Platform | Portable / launcher | Installer |
 | --- | --- | --- |
-| Windows x64 | [YT-Duo-4.7.6-Portable.exe](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-Portable.exe) | [YT-Duo-4.7.6-Setup.exe](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-Setup.exe) |
+| Windows x64 | [Portable EXE](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.5/YT-Duo-4.8.5-Windows-Portable.exe) · [Portable ZIP](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.5/YT-Duo-4.8.5-Portable.zip) | [Setup EXE](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.5/YT-Duo-4.8.5-Setup.exe) |
 | Linux | [YT-Duo-4.7.6-Linux.sh](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-Linux.sh) | — |
 | macOS | [YT-Duo-4.7.6-macOS.command](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-macOS.command) | — |
 
-Download links point to the v4.7.6 release assets. Local builds are written to the windows, linux, and macos subfolders here. Compiled downloads are ignored by Git and distributed through GitHub Releases.
+Windows v4.8.5 includes the usability update fix. Setup installs for the current user. Leave **Open YT-Duo** checked and click **Finish** to launch it. Verify the Windows packages with the [v4.8.5 checksums](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.5/SHA256SUMS.txt). Linux and macOS launchers are available in the [v4.7.6 legacy release](https://github.com/4Raisan/YT-Duo/releases/tag/v4.7.6).
 
-Windows builds bundle Python/Tk. Setup installs for the current user with Start menu, optional desktop shortcut, and uninstall support. Starting with 4.7.4, portable and Setup both default to `YT-Duo Downloads` in the Windows Downloads known folder; installed settings stay under `%LOCALAPPDATA%/YT-Duo/data/.ytduo` and survive uninstall. Videos use the chosen base folder and music its `Audio` child; Browse overrides the base. Both include Python/Tk, yt-dlp with its YouTube JS helpers, FFmpeg, FFprobe and Deno. No Python, FFmpeg, Deno, winget, or system PATH setup is needed for these Windows downloads. Windows packages use lossless LZMS compression and a purpose-built FFmpeg subset to reduce download size. First launch extracts the private runtime; later launches reuse it. Settings, history and temporary audio/video files are grouped in the private `.ytduo` folder; it is hidden on Windows. Existing recognized files migrate automatically. Executables remain unsigned.
+Windows builds include yt-dlp with its YouTube JS helpers, FFmpeg, FFprobe and Deno. Setup adds a Start menu shortcut and supports uninstall. Installed settings stay under `%LOCALAPPDATA%/YT-Duo/data/.ytduo` and survive uninstall. Downloads default to `YT-Duo Downloads` in the Windows Downloads folder. Browse changes that location. The standalone Portable EXE extracts its private runtime on first launch. For the ZIP, extract the entire archive before opening `YT-Duo.exe`. Executables are unsigned.
 
 Unix launchers embed app source and require Python 3.10+, Tkinter, `yt-dlp[default]`, FFmpeg, FFprobe and Deno. Run `sh YT-Duo-4.7.6-Linux.sh` on Linux; use `chmod +x YT-Duo-4.7.6-macOS.command` then double-click on macOS, or run with `sh`. Set `YTDUO_PYTHON` to select Python. Native Unix app bundles/installers are not provided.
 
