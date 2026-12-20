@@ -2,11 +2,11 @@
 
 | Platform | Portable / launcher | Installer |
 | --- | --- | --- |
-| Windows x64 | [Portable EXE](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.5/YT-Duo-4.8.5-Windows-Portable.exe) · [Portable ZIP](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.5/YT-Duo-4.8.5-Portable.zip) | [Setup EXE](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.5/YT-Duo-4.8.5-Setup.exe) |
+| Windows x64 | [Portable EXE](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.6/YT-Duo-4.8.6-Windows-Portable.exe) · [Portable ZIP](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.6/YT-Duo-4.8.6-Portable.zip) | [Setup EXE](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.6/YT-Duo-4.8.6-Setup.exe) |
 | Linux | [YT-Duo-4.7.6-Linux.sh](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-Linux.sh) | — |
 | macOS | [YT-Duo-4.7.6-macOS.command](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-macOS.command) | — |
 
-Windows v4.8.5 includes the usability update fix. Setup installs for the current user. Leave **Open YT-Duo** checked and click **Finish** to launch it. Verify the Windows packages with the [v4.8.5 checksums](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.5/SHA256SUMS.txt). Linux and macOS launchers are available in the [v4.7.6 legacy release](https://github.com/4Raisan/YT-Duo/releases/tag/v4.7.6).
+Windows v4.8.6 reopens unfinished downloads as **Paused**. Select **Resume queue** to continue. Setup installs for the current user. Leave **Open YT-Duo** checked and click **Finish** to launch it. Verify the Windows packages with the [v4.8.6 checksums](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.6/SHA256SUMS.txt). Linux and macOS launchers are available in the [v4.7.6 legacy release](https://github.com/4Raisan/YT-Duo/releases/tag/v4.7.6).
 
 Windows builds include yt-dlp with its YouTube JS helpers, FFmpeg, FFprobe and Deno. Setup adds a Start menu shortcut and supports uninstall. Installed settings stay under `%LOCALAPPDATA%/YT-Duo/data/.ytduo` and survive uninstall. Downloads default to `YT-Duo Downloads` in the Windows Downloads folder. Browse changes that location. The standalone Portable EXE extracts its private runtime on first launch. For the ZIP, extract the entire archive before opening `YT-Duo.exe`. Executables are unsigned.
 
