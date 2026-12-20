@@ -1,9 +1,13 @@
 """JSON-lines worker for the native frontend. The Tk UI is never imported."""
+import errno
 import json
+import os
 import sys
 import subprocess
 import zipfile
 import threading
+import time
+from contextlib import contextmanager
 from urllib.parse import urlencode, urlsplit
 from urllib.request import urlopen
 
@@ -18,6 +22,37 @@ downloader_updates.activate()
 from ytduo import engine, selector
 from ytduo.config import Settings, read_user_config
 from ytduo.gui_worker import EventBridge
+
+
+@contextmanager
+def download_slot(state_dir, bridge, emit):
+    """Keep a reopened Windows app from racing its previous worker."""
+    if os.name != "nt":
+        yield
+        return
+
+    import msvcrt
+
+    os.makedirs(state_dir, exist_ok=True)
+    with open(os.path.join(state_dir, "native-download.lock"), "a+b") as lock:
+        deadline = time.monotonic() + 60
+        waiting = False
+        while not bridge.checkpoint():
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as error:
+                if error.errno != errno.EACCES:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise OSError("The previous download worker still has the queue open. Try Resume again.") from error
+                if not waiting:
+                    emit("phase", {"label": "Waiting for previous download to pause"})
+                    waiting = True
+                time.sleep(0.1)
+        else:
+            raise engine.Cancelled()
+        yield
 
 
 def bootstrap():
@@ -140,8 +175,20 @@ def main():
         bootstrap()
         return
     stream = open(sys.stdin.fileno(), "rb", buffering=0, closefd=False)
+    bridge = EventBridge()
+    disconnected = False
+
     def emit(event, data):
-        print(json.dumps({"event": event, "data": data}, default=str), flush=True)
+        nonlocal disconnected
+        if disconnected:
+            return
+        try:
+            print(json.dumps({"event": event, "data": data}, default=str), flush=True)
+        except BrokenPipeError:
+            # Finish any result already being committed, then stop at the next
+            # engine checkpoint. A closed window must not abort finalization.
+            disconnected = True
+            bridge.request_cancel()
 
     def queue_entries(message, defaults):
         if "items" not in message:
@@ -151,13 +198,12 @@ def main():
 
     try:
         request = json.loads(stream.readline())
-        settings = Settings(**request["settings"])
+        settings = Settings(**request["settings"]).replace(resume_split=True)
         urls = queue_entries(request, settings)
     except (ValueError, TypeError, KeyError) as error:
         emit("worker_error", {"reason": engine.classify_error(error)})
         return
 
-    bridge = EventBridge()
     confirmation = threading.Condition()
     answers = []
     pending = []
@@ -201,8 +247,11 @@ def main():
 
     threading.Thread(target=controls, daemon=True).start()
     try:
-        engine.run_batch(urls, settings, emit=emit, should_stop=bridge.checkpoint,
-                         take_more=take_more, confirm_redownload=confirm)
+        with download_slot(settings.state_dir, bridge, emit):
+            engine.run_batch(urls, settings, emit=emit, should_stop=bridge.checkpoint,
+                             take_more=take_more, confirm_redownload=confirm)
+    except engine.Cancelled:
+        pass
     except Exception as error:
         emit("worker_error", {"reason": engine.classify_error(error)})
 

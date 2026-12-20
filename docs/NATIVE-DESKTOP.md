@@ -38,3 +38,11 @@ From 4.8.0, Windows Setup uses the original YT-Duo installation identity and set
 The app checks GitHub on startup. Portable offers the newest matching ZIP. Installed copies show Setup download progress, verify the published size and SHA-256 digest, and let Setup restart the app after installation.
 
 The download progress row has a fixed layout height and window auto-sizing is bounded by monitor height. Starting the download process and writing worker controls happen off the UI thread. The portable EXE extracts its bundled worker into a per-user runtime cache and keeps portable preferences beside the downloaded EXE. If using the ZIP, extract the entire folder to keep the worker alongside the app.
+
+## Resume after closing or a crash
+
+YT-Duo saves unfinished queue rows in order as you add or change them. When you reopen the same installed profile or portable folder, the Queue section opens with unfinished items marked **Paused**. Select **Resume queue** to continue in order, or **Resume** on an individual row. Each row keeps its original download settings and destination. Completed and skipped items leave the saved queue, and failed items remain available to retry.
+
+The worker reuses compatible partial streams and restarts any interrupted final processing. For split downloads it can reuse completed byte ranges from the local recycle cache, subject to the existing age and size limits. A changed format, a server that cannot resume a transfer, or a missing local checkpoint can require downloading that stream again.
+
+Queue recovery starts with items added in 4.8.6. For interrupted downloads from earlier builds, add the original link again with the same settings so the worker can find compatible partial files.

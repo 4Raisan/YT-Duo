@@ -11,8 +11,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod queue_store;
 mod split_time;
 mod updater;
+use queue_store::{QueueItem, QueueStatus, QueueStore};
 use split_time::SplitClock;
 
 #[cfg(windows)]
@@ -101,42 +103,6 @@ impl Panel {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum QueueStatus {
-    #[default]
-    Queued,
-    Active,
-    Saved,
-    Skipped,
-    Failed,
-    Stopped,
-}
-
-impl QueueStatus {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Queued => "Queued",
-            Self::Active => "Active",
-            Self::Saved => "Saved",
-            Self::Skipped => "Skipped",
-            Self::Failed => "Failed",
-            Self::Stopped => "Stopped",
-        }
-    }
-
-    fn pending(self) -> bool {
-        matches!(self, Self::Queued | Self::Stopped)
-    }
-}
-
-#[derive(Default)]
-struct QueueItem {
-    settings: Value,
-    title: String,
-    status: QueueStatus,
-    detail: String,
-}
-
 struct Desktop {
     root: PathBuf,
     preferences: PathBuf,
@@ -147,6 +113,8 @@ struct Desktop {
     output: String,
     queue: Vec<String>,
     queue_items: HashMap<String, QueueItem>,
+    queue_store: Option<QueueStore>,
+    queue_error: Option<String>,
     active_url: Option<String>,
     phase: String,
     title_pending: VecDeque<String>,
@@ -191,6 +159,20 @@ impl Desktop {
         let state = state_home(&root);
         let state = state.join(".ytduo");
         let preferences = state.join("native-config.json");
+        let (queue_store, rows, queue_error) = match QueueStore::open(&state) {
+            Ok((store, rows)) => (Some(store), rows, None),
+            Err(error) => (
+                None,
+                Vec::new(),
+                Some(format!("Could not open saved queue. {error}")),
+            ),
+        };
+        let queue: Vec<_> = rows.iter().map(|(url, _)| url.clone()).collect();
+        let panel = if queue.is_empty() {
+            Panel::Closed
+        } else {
+            Panel::Options
+        };
         let prefs: Value = [&preferences, &state.join("config.json")]
             .iter()
             .find_map(|file| serde_json::from_slice(&fs::read(file).ok()?).ok())
@@ -245,8 +227,10 @@ impl Desktop {
             icon,
             url: String::new(),
             output,
-            queue: vec![],
-            queue_items: HashMap::new(),
+            queue,
+            queue_items: rows.into_iter().collect(),
+            queue_store,
+            queue_error,
             active_url: None,
             phase: String::new(),
             title_pending: VecDeque::new(),
@@ -257,7 +241,7 @@ impl Desktop {
             progress: None,
             transfer: String::new(),
             speed: String::new(),
-            panel: Panel::Closed,
+            panel,
             split: false,
             split_attempted: false,
             from: SplitClock::new(0),
@@ -329,6 +313,7 @@ impl Desktop {
                 && let Some(item) = self.queue_items.get_mut(&url)
             {
                 item.title = title.to_owned();
+                self.checkpoint_queue();
             }
         }
         if url != self.preview_url || self.preview_due.is_some() {
@@ -364,6 +349,7 @@ impl Desktop {
                         && let Some(title) = result["title"].as_str()
                     {
                         item.title = title.to_owned();
+                        self.checkpoint_queue();
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.title_job = None,
@@ -416,6 +402,9 @@ impl Desktop {
 
     fn enqueue(&mut self, urls: Vec<String>) -> Vec<String> {
         let mut added = Vec::new();
+        if self.queue_store.is_none() {
+            return added;
+        }
         if self.split
             && self.from.range_error(&self.to).is_some()
             && urls.iter().any(|url| !self.queue_items.contains_key(url))
@@ -448,7 +437,28 @@ impl Desktop {
             );
             added.push(url);
         }
+        if !added.is_empty() && !self.checkpoint_queue() {
+            self.queue.truncate(self.queue.len() - added.len());
+            for url in &added {
+                self.queue_items.remove(url);
+            }
+            self.title_pending
+                .retain(|url| self.queue_items.contains_key(url));
+            return Vec::new();
+        }
         added
+    }
+
+    fn checkpoint_queue(&mut self) -> bool {
+        let Some(store) = &self.queue_store else {
+            return false;
+        };
+        let rows = self.queue.iter().map(|url| (url, &self.queue_items[url]));
+        self.queue_error = store
+            .save(rows)
+            .err()
+            .map(|error| format!("Could not save the queue. {error}"));
+        self.queue_error.is_none()
     }
 
     fn queue_payload(&self, urls: &[String]) -> Vec<Value> {
@@ -487,6 +497,7 @@ impl Desktop {
         if let Some(item) = self.queue_items.get_mut(url) {
             item.status = status;
             item.detail = detail;
+            self.checkpoint_queue();
         }
         if self.active_url.as_deref() == Some(url) {
             self.active_url = None;
@@ -604,12 +615,18 @@ impl Desktop {
                 self.preferences.display()
             ));
         }
-        let items = self.queue_payload(&urls);
         for url in &urls {
             let item = self.queue_items.get_mut(url).unwrap();
+            if item.settings["numbered"].is_null() {
+                item.settings["numbered"] = json!(numbered);
+            }
             item.status = QueueStatus::Queued;
             item.detail.clear();
         }
+        if !self.checkpoint_queue() {
+            return;
+        }
+        let items = self.queue_payload(&urls);
         self.download = Some(start_worker(
             self.root.clone(),
             ctx.clone(),
@@ -675,6 +692,7 @@ impl Desktop {
                         && let Some(title) = d["title"].as_str()
                     {
                         item.title = title.to_owned();
+                        self.checkpoint_queue();
                     }
                     self.phase("Downloading");
                 }
@@ -704,8 +722,8 @@ impl Desktop {
                         self.note(&format!("{} · Stopped", self.active_item()));
                         self.finish_item(
                             &url,
-                            QueueStatus::Stopped,
-                            "Download stopped. Start queue to resume.".into(),
+                            QueueStatus::Paused,
+                            "Download paused. Select Resume to continue.".into(),
                         );
                     }
                 }
@@ -804,8 +822,8 @@ impl Desktop {
                     if let Some(url) = self.active_url.clone() {
                         self.finish_item(
                             &url,
-                            QueueStatus::Failed,
-                            "Download engine stopped before reporting a result. Retry this item."
+                            QueueStatus::Paused,
+                            "Download engine stopped before reporting a result. Select Resume."
                                 .into(),
                         );
                     }
@@ -1122,6 +1140,12 @@ fn queue_status_mark(ui: &mut egui::Ui, status: QueueStatus, palette: &Value) {
     let painter = ui.painter();
     let offset = |x, y| center + egui::vec2(x, y);
     match status {
+        QueueStatus::Paused => {
+            let stroke = egui::Stroke::new(1.8, color(palette, "text_dim"));
+            for x in [-2.5, 2.5] {
+                painter.line_segment([offset(x, -4.0), offset(x, 4.0)], stroke);
+            }
+        }
         QueueStatus::Active => {
             let ink = color(palette, "accent");
             painter.circle_filled(center, 7.0, ink.gamma_multiply(0.17));
@@ -1310,8 +1334,7 @@ impl eframe::App for Desktop {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if compact_control(ui, "×", "Close YT-Duo", 28.0, !active, &palette)
-                            .clicked()
+                        if compact_control(ui, "×", "Close YT-Duo", 28.0, true, &palette).clicked()
                         {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -1789,12 +1812,11 @@ impl eframe::App for Desktop {
                                                     {
                                                         ctx.copy_text(url.clone());
                                                     }
-                                                    let action =
-                                                        if item.status == QueueStatus::Failed {
-                                                            "Retry"
-                                                        } else {
-                                                            "Download"
-                                                        };
+                                                    let action = match item.status {
+                                                        QueueStatus::Failed => "Retry",
+                                                        QueueStatus::Paused => "Resume",
+                                                        _ => "Download",
+                                                    };
                                                     if ui
                                                         .add_enabled(
                                                             !active,
@@ -1871,6 +1893,7 @@ impl eframe::App for Desktop {
                                             {
                                                 let url = self.queue.remove(index);
                                                 self.queue_items.remove(&url);
+                                                self.checkpoint_queue();
                                             }
                                         }
                                         if ui.button("Clear").clicked() {
@@ -1878,6 +1901,7 @@ impl eframe::App for Desktop {
                                             self.queue_items.clear();
                                             self.title_pending.clear();
                                             self.selected = None;
+                                            self.checkpoint_queue();
                                         }
                                     });
                                 });
@@ -1925,11 +1949,21 @@ impl eframe::App for Desktop {
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let waiting = self.queue_urls(QueueStatus::pending);
+                            let waiting = self.queue_urls(|s| {
+                                s == QueueStatus::Queued || s == QueueStatus::Paused
+                            });
                             let waiting_count = waiting.len();
+                            let recover = waiting
+                                .iter()
+                                .any(|url| self.queue_items[url].status == QueueStatus::Paused);
                             let failed = self.queue_urls(|s| s == QueueStatus::Failed);
                             ui.add_enabled_ui(!active && !waiting.is_empty(), |ui| {
-                                if primary(ui, "Start queue", &palette, 94.0).clicked() {
+                                let action = if recover {
+                                    "Resume queue"
+                                } else {
+                                    "Start queue"
+                                };
+                                if primary(ui, action, &palette, 108.0).clicked() {
                                     self.start(&ctx, waiting, true);
                                 }
                             });
@@ -1948,9 +1982,17 @@ impl eframe::App for Desktop {
                                 self.start(&ctx, failed, true);
                             }
                             if waiting_count > 0
-                                && pill(ui, &format!("{waiting_count} queued"), false, &palette)
-                                    .on_hover_text("Show the download queue")
-                                    .clicked()
+                                && pill(
+                                    ui,
+                                    &format!(
+                                        "{waiting_count} {}",
+                                        if recover { "waiting" } else { "queued" }
+                                    ),
+                                    false,
+                                    &palette,
+                                )
+                                .on_hover_text("Show the download queue")
+                                .clicked()
                             {
                                 self.panel = Panel::Options;
                             }
@@ -1975,6 +2017,9 @@ impl eframe::App for Desktop {
                             }
                         });
                     });
+                    if let Some(error) = &self.queue_error {
+                        ui.colored_label(color(&palette, "danger"), error);
+                    }
                     if self.panel == Panel::Terminal {
                         egui::Frame::new()
                             .fill(color(&palette, "surface"))
@@ -2062,11 +2107,12 @@ impl eframe::App for Desktop {
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             if active {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.message = "Stop the active download before closing.".into();
-            } else {
-                let _ = self.save();
+                self.send(json!({"action":"stop"}));
             }
+            if self.queue_error.is_some() {
+                self.checkpoint_queue();
+            }
+            let _ = self.save();
         }
     }
 }

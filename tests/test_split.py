@@ -173,6 +173,21 @@ class Indexes(unittest.TestCase):
                 with open(path, "rb") as stream:
                     self.assertEqual(stream.read(), init + reader.data[rows[0][2]:rows[-1][3]+1])
 
+    def test_resume_discards_partial_chunk_and_reuses_finished_ranges(self):
+        reader = MemoryReader(b"abcdefghijkl")
+        reader.MAX_READ = 4
+        planned = (b"header", [(0, 1, 0, 7), (1, 2, 8, 11)])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "checkpoint"
+            path.write_bytes(b"headerabcdXX")
+            self.assertEqual(list(split.transfer(reader, planned, path, resume=True)),
+                             [(4, 12), (8, 12), (12, 12)])
+            self.assertEqual(reader.reads, [(4, 7), (8, 11)])
+            self.assertEqual(path.read_bytes(), b"headerabcdefghijkl")
+            reader.reads.clear()
+            self.assertEqual(list(split.transfer(reader, planned, path, resume=True)), [(12, 12)])
+            self.assertEqual(reader.reads, [])
+
     def test_nested_index_refused_before_media(self):
         with self.assertRaisesRegex(split.SplitError, "Nested"):
             split.plan(MemoryReader(mp4_fixture(nested=True)), 100, 110, 500)

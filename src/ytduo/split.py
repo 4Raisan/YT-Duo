@@ -4,6 +4,7 @@ All network reads are bounded. Unsupported indexes fail closed; this module
 never invokes yt-dlp's full-file downloader or FFmpeg's network protocols.
 """
 
+import hashlib
 import math
 import json
 import os
@@ -402,18 +403,48 @@ def plan(reader, start, end, duration):
         raise SplitError("Malformed or unsupported media index.") from exc
 
 
-def transfer(reader, planned, path):
+def transfer(reader, planned, path, *, resume=False):
     init, rows = planned
     total = sum(last - first + 1 for _, _, first, last in rows)
     done = 0
-    with open(path, "xb") as stream:
-        stream.write(init)
+    with open(path, "a+b" if resume else "xb") as stream:
+        previous = stream.tell()
+        if previous:
+            stream.seek(0)
+            if stream.read(len(init)) != init or previous > len(init) + total:
+                stream.truncate(0)
+                previous = 0
+        if not previous:
+            stream.write(init)
+        resumed = False
         for _, _, first, last in rows:
             for start in range(first, last + 1, reader.MAX_READ):
-                data = reader.read(start, min(start + reader.MAX_READ - 1, last))
+                end = min(start + reader.MAX_READ - 1, last)
+                if len(init) + done + end - start + 1 <= previous:
+                    done += end - start + 1
+                    continue
+                if previous and not resumed:
+                    stream.truncate(len(init) + done)
+                    if done:
+                        yield done, total
+                    resumed = True
+                data = reader.read(start, end)
                 stream.write(data)
                 done += len(data)
                 yield done, total
+        if previous == len(init) + total:
+            yield done, total
+
+
+def split_checkpoint(settings, info, fmt, selected):
+    init, rows = selected
+    stream = urlsplit(fmt["url"])
+    revision = next((value for name, value in parse_qsl(stream.query) if name == "lmt"), None)
+    identity = (info.get("extractor_key"), info["id"], fmt["format_id"],
+                fmt["ext"], fmt["filesize"], revision, rows)
+    key = hashlib.sha256(json.dumps(identity).encode() + init).hexdigest()
+    os.makedirs(settings.recycle_dir, exist_ok=True)
+    return os.path.join(settings.recycle_dir, "split-" + key + "." + fmt["ext"])
 
 
 def cap_mp4_duration(path, seconds):
@@ -561,6 +592,7 @@ def run(info, index, settings, emit, should_stop=None):
     opts = engine._base_opts(settings, engine.EngineLogger(emit))
     opts.pop("download_archive", None)
     output, output_reserved = None, False
+    checkpoints = []
     os.makedirs(os.path.join(settings.state_dir, "work"), exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="split-", dir=os.path.join(settings.state_dir, "work")) as work:
         try:
@@ -579,13 +611,18 @@ def run(info, index, settings, emit, should_stop=None):
                     for label, _, _, selected in planned
                 })
                 for label, fmt, reader, selected in planned:
-                    source = os.path.join(work, label + "." + fmt["ext"])
+                    if settings.resume_split:
+                        source = split_checkpoint(settings, info, fmt, selected)
+                        checkpoints.append(source)
+                    else:
+                        source = os.path.join(work, label + "." + fmt["ext"])
                     track_started = time.monotonic()
-                    for done, total in transfer(reader, selected, source):
+                    before_transfer = reader.received
+                    for done, total in transfer(reader, selected, source, resume=settings.resume_split):
                         transfer_state = progress.update(label, {
                             "downloaded_bytes": done, "total_bytes": total})
                         elapsed = max(0.1, time.monotonic() - track_started)
-                        rate = done / elapsed
+                        rate = (reader.received - before_transfer) / elapsed
                         remaining = transfer_state["total_bytes"] - transfer_state["downloaded_bytes"]
                         eta_seconds = math.ceil(remaining / rate) if rate else 0
                         minutes, seconds = divmod(max(0, eta_seconds), 60)
@@ -652,6 +689,11 @@ def run(info, index, settings, emit, should_stop=None):
                     raise SplitError(f"Cannot preserve split timing ({track['codec_type']}: start {begin:.3f}s, duration {length:.3f}s; requested {duration:.3f}s). No full-file fallback was used.")
             report.update(path=output, split_start=start, split_end=end,
                           received_media_and_index_bytes=received)
+            for checkpoint in checkpoints:
+                try:
+                    os.remove(checkpoint)
+                except OSError:
+                    pass
             emit("merged", {"index": index, "report": report})
             return report
         except BaseException:

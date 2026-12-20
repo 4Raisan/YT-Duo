@@ -186,6 +186,7 @@ class Settings:
         numbered=None,
         split_start=None,
         split_end=None,
+        resume_split=False,
     ):
         self.root = os.path.abspath(root or project_root())
         self.state_dir = os.path.join(self.root, ".ytduo")
@@ -224,6 +225,7 @@ class Settings:
         from .split import validate
         interval = validate(split_start, split_end)
         self.split_start, self.split_end = interval or (None, None)
+        self.resume_split = resume_split
         if self.audio_bitrate not in (None, 128, 192, 256, 320):
             raise ValueError("audio bitrate must be 128, 192, 256, 320 or best")
         if self.audio_bitrate and audio_format != "mp3":
@@ -300,6 +302,7 @@ class Settings:
             "numbered": self.numbered,
             "split_start": self.split_start,
             "split_end": self.split_end,
+            "resume_split": self.resume_split,
         }
         fields.update(changes)
         return Settings(**fields)
