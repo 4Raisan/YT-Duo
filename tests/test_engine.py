@@ -851,6 +851,26 @@ class BrowserRecovery(unittest.TestCase):
         run.assert_called_once()
 
 class DefaultBrowserRecovery(unittest.TestCase):
+    def test_direct_stream_uses_probe_then_refreshes_on_expiry(self):
+        settings = config.Settings(download_attempts=2, retry_delay_seconds=0)
+        fmt = {"format_id": "137", "protocol": "https", "url": "https://example.org/stream"}
+        info = {"id": "example", "title": "Test", "extractor_key": "Youtube",
+                "formats": [fmt, {"format_id": "140"}]}
+        with mock.patch.object(engine.yt_dlp, "YoutubeDL") as factory:
+            dl = factory.return_value.__enter__.return_value
+            dl.process_ie_result.side_effect = engine.yt_dlp.utils.DownloadError("403 Forbidden")
+            dl.extract_info.return_value = {"requested_downloads": [{"filepath": __file__}]}
+            path, _ = engine.fetch_stream("url", fmt, "file", "Video", settings, probed=info)
+            self.assertEqual(path, __file__)
+            self.assertEqual(dl.process_ie_result.call_args.args[0]["formats"], [fmt])
+            dl.extract_info.assert_called_once_with("url", download=True)
+            self.assertEqual(len(info["formats"]), 2)
+            dl.reset_mock()
+            engine.fetch_stream("url", fmt, "file", "Video",
+                                settings.replace(cookies_from_browser="brave:Default"), probed=info)
+            dl.process_ie_result.assert_not_called()
+            dl.extract_info.assert_called_once_with("url", download=True)
+
     def test_age_and_profile_failure_are_both_visible_without_private_details(self):
         settings = config.Settings(cookie_fallback=("brave:Profile 2",))
         with mock.patch.object(engine, "run_item", side_effect=[

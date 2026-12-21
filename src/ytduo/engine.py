@@ -470,7 +470,7 @@ def stream_suffix(label, fmt):
 
 
 def fetch_stream(url, fmt, outtmpl, label, settings, index=0, emit=None,
-                 should_stop=None, transfer=None):
+                 should_stop=None, transfer=None, *, probed=None):
     """Download one selected stream. Returns (filepath, info).
 
     Stream URLs are short-lived and high-bitrate streams are occasionally
@@ -496,7 +496,16 @@ def fetch_stream(url, fmt, outtmpl, label, settings, index=0, emit=None,
             opts["outtmpl"] = outtmpl
             opts["progress_hooks"] = [_make_hook(label, index, emit, should_stop, transfer)]
             with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
+                # Use the exact HTTPS stream just selected. Refresh expired URLs on retry.
+                if (attempt == 1 and probed and probed.get("extractor_key") == "Youtube"
+                        and not probed.get("is_live") and fmt.get("protocol") == "https"
+                        and fmt.get("url") and not settings.cookies_from_browser and not settings.cookie_file):
+                    metadata = {key: probed[key] for key in (
+                        "id", "title", "duration", "webpage_url", "extractor", "extractor_key",
+                        "http_headers", "original_url") if key in probed}
+                    info = ydl.process_ie_result({**metadata, "formats": [dict(fmt)]}, download=True)
+                else:
+                    info = ydl.extract_info(url, download=True)
 
             downloads = info.get("requested_downloads") or []
             path = downloads[0].get("filepath") if downloads else None
@@ -1106,11 +1115,11 @@ def run_item(url, index, total, settings, emit=None, should_stop=None,
     try:
         video_path, _ = fetch_stream(
             url, video_fmt, os.path.join(settings.video_dir, f"%(id)s_{stream_suffix('Video', video_fmt)}.%(ext)s"),
-            "Video", settings, index, emit, should_stop, transfer)
+            "Video", settings, index, emit, should_stop, transfer, probed=info)
         if audio_fmt:
             audio_path, _ = fetch_stream(
                 url, audio_fmt, os.path.join(settings.audio_dir, f"%(id)s_{stream_suffix('Audio', audio_fmt)}.%(ext)s"),
-                "Audio", settings, index, emit, should_stop, transfer)
+                "Audio", settings, index, emit, should_stop, transfer, probed=info)
 
         report = merge(index, title, video_path, audio_path, video_fmt,
                        audio_fmt, settings, emit)
