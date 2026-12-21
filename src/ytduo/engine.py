@@ -273,27 +273,48 @@ ERROR_HINTS = [
 ]
 
 
-AUTH_FAILURES = {"youtube_verification", "youtube_age_verification", "cookie_database", "cookie_decryption"}
+AUTH_FAILURES = {"youtube_verification", "youtube_age_verification", "youtube_private",
+                 "cookie_database", "cookie_decryption"}
+
+
+class AccessFailure(Exception):
+    """Keep only classified messages, never raw cookie errors or profile paths."""
+
+    def __init__(self, attempts):
+        primary = next((info for _, info in attempts if info["category"].startswith("youtube_")),
+                       attempts[-1][1])
+        details = [f"{source}: {info['reason']}" for source, info in attempts
+                   if source and info is not primary]
+        self.info = {**primary, "reason": " ".join([primary["reason"], *details])}
+        if any(info["category"].startswith("cookie_") for _, info in attempts):
+            self.info["gui_action"] = "Try another browser profile that can play the video."
+        super().__init__(self.info["reason"])
 
 
 def failure_info(exc):
+    if isinstance(exc, AccessFailure):
+        return exc.info
     message = str(exc).lower().replace("’", "'")
     rules = (
         ("cookie_database", ("could not copy", "could not find", "database is locked"),
          "Could not read the browser cookie database.",
-         "Close the selected browser completely or choose another browser and retry.",
+         "Close the browser completely or try another profile.",
          "Close the selected browser or retry with --cookies-from-browser BROWSER."),
         ("cookie_decryption", ("dpapi", "failed to decrypt", "cannot decrypt", "app-bound"),
          "Could not decrypt the browser cookies.",
-         "Choose another browser and retry.",
+         "Try a different signed-in profile.",
          "Retry with another --cookies-from-browser BROWSER."),
         ("youtube_age_verification", ("confirm your age", "age-restricted", "age restricted"),
-         "YouTube requires age verification.",
-         "Choose browser and retry with an account that can play the video.",
+         "18+ video. YouTube requires age verification.",
+         "Use an age-verified adult account that can play the video.",
          "Retry with --cookies-from-browser BROWSER using an account that can play the video."),
+        ("youtube_private", ("private video", "this video is private"),
+         "Private video. YouTube requires an invited account.",
+         "Sign in with the account the owner invited.",
+         "Retry with --cookies-from-browser BROWSER using an invited account."),
         ("youtube_verification", ("sign in to confirm", "confirm you're not a bot"),
          "YouTube requested sign-in verification.",
-         "Choose browser and retry after signing in to YouTube there.",
+         "Sign in and confirm playback in your browser.",
          "Sign in to YouTube and retry with --cookies-from-browser BROWSER."),
         ("offline", ("getaddrinfo failed", "name resolution", "network is unreachable",
                      "network unreachable", "no route to host", "winerror 10051"),
@@ -324,16 +345,24 @@ def failure_info(exc):
 
 def run_with_cookie_fallback(url, index, total, settings, emit, should_stop, confirm_redownload):
     sources = dict.fromkeys((settings.cookies_from_browser, *settings.cookie_fallback))
+    attempts = []
     for attempt, source in enumerate(sources, 1):
         if should_stop():
             raise Cancelled()
         if attempt > 1:
-            emit("browser_retry", {"browser": source})
+            emit("browser_retry", {"browser": source.partition(":")[0],
+                                   "reason": attempts[-1][1]["reason"]})
         try:
             return run_item(url, index, total, settings.replace(cookies_from_browser=source),
                             emit, should_stop, confirm_redownload=confirm_redownload)
         except Exception as exc:
-            if attempt == len(sources) or failure_info(exc)["category"] not in AUTH_FAILURES:
+            info = failure_info(exc)
+            if info["category"] not in AUTH_FAILURES:
+                raise
+            attempts.append((source.partition(":")[0].title() if source else None, info))
+            if attempt == len(sources):
+                if len(attempts) > 1:
+                    raise AccessFailure(attempts) from None
                 raise
 
 
@@ -393,7 +422,7 @@ def _base_opts(settings, logger):
         "cookiefile": settings.cookie_file,
     }
     if settings.cookies_from_browser:
-        opts["cookiesfrombrowser"] = (settings.cookies_from_browser,)
+        opts["cookiesfrombrowser"] = tuple(settings.cookies_from_browser.split(":", 1))
     if settings.use_archive:
         opts["download_archive"] = settings.archive_file
     ffmpeg = find_ffmpeg(settings)
@@ -976,6 +1005,44 @@ def run_music(url, index, title, formats, settings, emit, should_stop=None):
     return report
 
 
+def _restricted_quality(url, settings, info, emit, logger):
+    """Try an explicitly chosen profile for HD without losing a playable public stream."""
+    if ((info.get("age_limit") or 0) < 18 or settings.media_type != "video"
+            or settings.split_start is not None or settings.cookies_from_browser
+            or len(settings.cookie_fallback) != 1 or ":" not in settings.cookie_fallback[0]):
+        return settings, info, None
+    source = settings.cookie_fallback[0]
+    browser = source.partition(":")[0].title()
+
+    def height(metadata):
+        try:
+            video, _, _ = selector.pick_streams(metadata.get("formats") or [], settings.mode,
+                                                 settings.max_height)
+            return selector.height_of(video) or 0
+        except NoSuitableFormat:
+            return 0
+
+    public = height(info)
+    if settings.max_height and public >= settings.max_height:
+        return settings, info, None
+    if not public:
+        raise RuntimeError("Age-restricted video: no public formats for this selection")
+    emit("browser_retry", {"browser": browser, "reason": "18+ video. Checking higher resolutions."})
+    signed = settings.replace(cookies_from_browser=source)
+    try:
+        candidate = probe(url, signed, logger)
+    except Cancelled:
+        raise
+    except Exception as exc:
+        failure = failure_info(exc)
+        reason = failure["reason"] if failure["category"] in AUTH_FAILURES else "Profile check failed."
+        return settings, info, (f"18+ video. {browser}: {reason} Using public quality. "
+                                "For higher quality, change Options > YT access and download again.")
+    if height(candidate) > public:
+        return signed, candidate, None
+    return settings, info, None
+
+
 def run_item(url, index, total, settings, emit=None, should_stop=None,
              confirm_redownload=None):
     """Process one URL end-to-end. Raises on failure; returns a report.
@@ -996,6 +1063,9 @@ def run_item(url, index, total, settings, emit=None, should_stop=None,
 
     logger = EngineLogger(emit)
     info = probe(url, settings, logger)
+    if should_stop and should_stop():
+        raise Cancelled()
+    settings, info, access_note = _restricted_quality(url, settings, info, emit, logger)
     from . import split
     split.validate(settings.split_start, settings.split_end, info)
     title = info.get("title") or info.get("id") or f"item {index}"
@@ -1020,6 +1090,9 @@ def run_item(url, index, total, settings, emit=None, should_stop=None,
         return report
     video_fmt, audio_fmt, needs_merge = selector.pick_streams(
         formats, settings.mode, settings.max_height)
+    height = selector.height_of(video_fmt)
+    restricted = (info.get("age_limit") or 0) >= 18
+    below_cap = settings.max_height and height and height < settings.max_height
 
     emit("probe", {
         "index": index,
@@ -1041,6 +1114,12 @@ def run_item(url, index, total, settings, emit=None, should_stop=None,
 
         report = merge(index, title, video_path, audio_path, video_fmt,
                        audio_fmt, settings, emit)
+        if access_note:
+            report.setdefault("notes", []).append(access_note)
+        if below_cap:
+            prefix = "18+ video. " if restricted else ""
+            report.setdefault("notes", []).append(
+                f"{prefix}Saved {height:g}p. {settings.max_height}p was unavailable for this format and session.")
         _record_archive(url, settings, report["path"], selection)
         return report
     except (NoSuitableFormat, MergeError, ValidationError, KeyboardInterrupt,

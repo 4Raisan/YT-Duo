@@ -7,6 +7,19 @@ from ytduo import native_worker
 
 
 class NativeLinkPreview(unittest.TestCase):
+    def test_recovery_points_to_actual_controls(self):
+        for message, reason in [("Confirm your age", "18+"), ("Private video", "Private"),
+                                ("Failed to decrypt using DPAPI", "decrypt")]:
+            failure = native_worker.engine.failure_info(RuntimeError(message))
+            self.assertIn(reason, failure["reason"])
+            guidance = native_worker.access_guidance(failure)
+            for control in ("Options > YT access", "Open YouTube", "Retry failed"):
+                self.assertIn(control, guidance)
+            preview, _ = self.scan(True, RuntimeError(message))
+            self.assertIn("Options > YT access", preview["message"])
+        offline = native_worker.engine.failure_info(RuntimeError("network unreachable"))
+        self.assertNotIn("YT access", native_worker.access_guidance(offline))
+
     def scan(self, supported, probe):
         request = io.StringIO(json.dumps({"url": "https://youtu.be/abcdefghijk"}) + "\n")
         response = io.StringIO()

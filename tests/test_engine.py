@@ -851,6 +851,50 @@ class BrowserRecovery(unittest.TestCase):
         run.assert_called_once()
 
 class DefaultBrowserRecovery(unittest.TestCase):
+    def test_age_and_profile_failure_are_both_visible_without_private_details(self):
+        settings = config.Settings(cookie_fallback=("brave:Profile 2",))
+        with mock.patch.object(engine, "run_item", side_effect=[
+                RuntimeError("Sign in to confirm your age"),
+                RuntimeError("Failed to decrypt cookies using DPAPI secret")]):
+            with self.assertRaises(engine.AccessFailure) as err:
+                engine.run_with_cookie_fallback("https://youtu.be/example", 1, 1, settings,
+                                                mock.Mock(), lambda: False, None)
+        info = engine.failure_info(err.exception)
+        self.assertEqual(info["category"], "youtube_age_verification")
+        self.assertIn("18+", info["reason"])
+        self.assertIn("Brave: Could not decrypt", info["reason"])
+        self.assertNotIn("secret", str(info))
+        self.assertNotIn("Profile 2", str(info))
+
+    def test_private_is_not_age_or_deleted(self):
+        info = engine.failure_info(RuntimeError("Private video. Sign in if granted access"))
+        self.assertEqual(info["category"], "youtube_private")
+        self.assertNotIn("18+", info["reason"])
+        self.assertNotIn(engine.failure_info(RuntimeError("Video unavailable"))["category"],
+                         engine.AUTH_FAILURES)
+
+    def test_profile_for_higher_resolution_preserves_public_stream_on_failure(self):
+        settings = config.Settings(max_height=1080, cookie_fallback=("brave:Profile 2",))
+        public = {"age_limit": 18, "formats": [{"height": 360}]}
+        hd = {"formats": [{"height": 1080}]}
+        def choose(formats, *_):
+            return formats[0], None, False
+        with mock.patch.object(engine.selector, "pick_streams", side_effect=choose), \
+                mock.patch.object(engine, "probe", side_effect=[RuntimeError("DPAPI"), hd]) as probe:
+            def check(info):
+                return engine._restricted_quality("url", settings, info, mock.Mock(), None)
+            self.assertEqual(check({"age_limit": 0})[2], None)
+            probe.assert_not_called()
+            chosen, metadata, note = check(public)
+            self.assertIs(metadata, public)
+            self.assertIsNone(chosen.cookies_from_browser)
+            self.assertIn("decrypt", note)
+            chosen, metadata, note = check(public)
+            self.assertIs(metadata, hd)
+            self.assertIsNone(note)
+            self.assertEqual(engine._base_opts(chosen, None)["cookiesfrombrowser"],
+                             ("brave", "Profile 2"))
+
     def test_age_verification_tries_brave_then_chrome_after_anonymous(self):
         settings = config.Settings()
         with mock.patch.object(engine, "run_item", side_effect=[

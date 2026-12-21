@@ -61,6 +61,13 @@ def bootstrap():
     print(json.dumps({"output_dir": settings.output_dir, **saved}), flush=True)
 
 
+def access_guidance(failure):
+    if failure["category"] in engine.AUTH_FAILURES:
+        return (failure["gui_action"] + "\nOptions > YT access > select a profile > "
+                "Open YouTube. Confirm playback, then click Retry failed.")
+    return failure["gui_action"]
+
+
 def preview():
     request = json.loads(sys.stdin.readline())
     settings = Settings(
@@ -80,13 +87,16 @@ def preview():
                 audio = True
             except selector.NoSuitableFormat:
                 audio = False
-            result = {"status": "ready", "heights": heights, "audio": audio, "title": info.get("title")}
+            result = {"status": "ready", "heights": heights, "audio": audio, "title": info.get("title"),
+                      "restricted": (info.get("age_limit") or 0) >= 18}
     except Exception as error:
         failure = engine.failure_info(error)
         category = failure["category"]
         invalid = category == "unavailable" or any(
             text in str(error).lower() for text in ("incomplete youtube id", "invalid url"))
         result = {"status": "invalid" if invalid else "unverified", "message": failure["reason"]}
+        if category in engine.AUTH_FAILURES:
+            result["message"] += " Select a profile in Options > YT access."
     print(json.dumps(result), flush=True)
 
 
@@ -182,6 +192,8 @@ def main():
         nonlocal disconnected
         if disconnected:
             return
+        if event == "item_failed":
+            data = {**data, "gui_action": access_guidance(data)}
         try:
             print(json.dumps({"event": event, "data": data}, default=str), flush=True)
         except BrokenPipeError:

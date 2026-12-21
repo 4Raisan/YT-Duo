@@ -11,6 +11,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod access;
 mod queue_store;
 mod split_time;
 mod updater;
@@ -134,6 +135,7 @@ struct Desktop {
     audio: bool,
     automatic: bool,
     selected: Option<usize>,
+    profiles: Vec<access::Profile>,
     paused: bool,
     confirm: Option<String>,
     download: Option<Download>,
@@ -173,11 +175,12 @@ impl Desktop {
         } else {
             Panel::Options
         };
-        let prefs: Value = [&preferences, &state.join("config.json")]
+        let mut prefs: Value = [&preferences, &state.join("config.json")]
             .iter()
             .find_map(|file| serde_json::from_slice(&fs::read(file).ok()?).ok())
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
+        access::restore(&mut prefs);
         let output = prefs["output_dir"]
             .as_str()
             .map(str::to_owned)
@@ -249,6 +252,7 @@ impl Desktop {
             audio: false,
             automatic: false,
             selected: None,
+            profiles: access::discover(),
             paused: false,
             confirm: None,
             download: None,
@@ -375,13 +379,8 @@ impl Desktop {
                 if let Some(result) = self.preview_cache.get(&url).cloned() {
                     self.accept_preview(ctx, url, result);
                 } else {
-                    self.preview_job = Some(link_job(
-                        &self.root,
-                        ctx,
-                        "--preview",
-                        url,
-                        self.prefs["cookies_from_browser"].clone(),
-                    ));
+                    self.preview_job =
+                        Some(link_job(&self.root, ctx, "--preview", url, Value::Null));
                 }
             }
         }
@@ -463,7 +462,11 @@ impl Desktop {
 
     fn queue_payload(&self, urls: &[String]) -> Vec<Value> {
         urls.iter()
-            .map(|url| json!({"url": url, "settings": self.queue_items[url].settings}))
+            .map(|url| {
+                let mut settings = self.queue_items[url].settings.clone();
+                access::apply(&mut settings, url, &self.prefs, &self.profiles);
+                json!({"url":url,"settings":settings})
+            })
             .collect()
     }
 
@@ -534,7 +537,14 @@ impl Desktop {
                         ""
                     };
                     (
-                        format!("{counts} video resolutions · {resolutions}{audio}"),
+                        format!(
+                            "{}{counts} video resolutions · {resolutions}{audio}",
+                            if self.preview["restricted"] == true {
+                                "18+ · "
+                            } else {
+                                ""
+                            }
+                        ),
                         "success",
                     )
                 } else {
@@ -564,6 +574,14 @@ impl Desktop {
             .collect()
     }
 
+    fn access_controls(&mut self, ui: &mut egui::Ui, header: bool) {
+        if access::controls(ui, &mut self.prefs, &mut self.profiles, header)
+            && let Err(error) = self.save()
+        {
+            self.note(&format!("Could not save YouTube access locally. {error}"));
+        }
+    }
+
     fn save(&mut self) -> std::io::Result<()> {
         self.prefs["output_dir"] = json!(self.output);
         let bytes = serde_json::to_vec_pretty(&self.prefs)?;
@@ -585,9 +603,7 @@ impl Desktop {
             "max_height": self.prefs["max_height"], "media_type": if self.audio {"audio"} else {"video"},
             "audio_format": self.prefs["audio_format"].as_str().unwrap_or("original"),
             "audio_bitrate": self.prefs["audio_bitrate"], "use_archive": self.prefs["use_archive"].as_bool().unwrap_or(true),
-            "cookies_from_browser": self.prefs["cookies_from_browser"],
-            "cookie_fallback": self.prefs["cookie_fallback"].as_str().unwrap_or("brave,chrome")
-                .split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>(),
+            "cookies_from_browser": null, "cookie_fallback": [],
             "split_start": self.split.then(|| self.from.timestamp()), "split_end": self.split.then(|| self.to.timestamp())
         })
     }
@@ -770,7 +786,11 @@ impl Desktop {
                 }
                 "item_ok" => {
                     let path = d["report"]["path"].as_str().unwrap_or_default();
-                    self.note(&format!("{} · Saved", self.active_item()));
+                    let resolution = d["report"]["resolution"]
+                        .as_str()
+                        .map(|r| format!(" · {r}"))
+                        .unwrap_or_default();
+                    self.note(&format!("{} · Saved{resolution}", self.active_item()));
                     if let Some(notes) = d["report"]["notes"].as_array() {
                         for note in notes.iter().filter_map(Value::as_str) {
                             self.note(note);
@@ -781,7 +801,7 @@ impl Desktop {
                         .map(str::to_owned)
                         .or_else(|| self.active_url.clone())
                     {
-                        self.finish_item(&url, QueueStatus::Saved, path.to_owned());
+                        self.finish_item(&url, QueueStatus::Saved, format!("{path}{resolution}"));
                     }
                     if !path.is_empty()
                         && self.prefs["open_after_download"].as_bool().unwrap_or(false)
@@ -791,8 +811,9 @@ impl Desktop {
                     }
                 }
                 "browser_retry" => self.note(&format!(
-                    "{} · Checking access with {}",
+                    "{} · {} Checking access with {}",
                     self.active_item(),
+                    d["reason"].as_str().unwrap_or_default(),
                     d["browser"].as_str().unwrap_or_default()
                 )),
                 "confirm_redownload" => self.confirm = d["url"].as_str().map(str::to_owned),
@@ -1388,11 +1409,20 @@ impl eframe::App for Desktop {
                         }
                     });
                 });
-                ui.label(
-                    RichText::new("Download YouTube videos in the best available quality.")
-                        .color(color(&palette, "text_dim"))
-                        .size(15.0),
-                );
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 278.).max(100.);
+                    ui.add_sized(
+                        [width, 22.],
+                        egui::Label::new(
+                            RichText::new("Download YouTube videos in the best available quality.")
+                                .color(color(&palette, "text_dim"))
+                                .size(15.0),
+                        )
+                        .halign(egui::Align::Min)
+                        .wrap(),
+                    );
+                    self.access_controls(ui, true);
+                });
 
                 ui.scope(|ui| {
                     let mut start = false;
@@ -1771,6 +1801,7 @@ impl eframe::App for Desktop {
                                 self.prefs["open_after_download"] = json!(open);
                                 self.prefs["font_scale"] = json!(scale);
 
+                                self.access_controls(ui, false);
                                 ui.label(RichText::new("Queue").strong());
                                 let pages = self.queue.len().div_ceil(3).max(1);
                                 self.queue_page = self.queue_page.min(pages - 1);

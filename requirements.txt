@@ -7,5 +7,5 @@
 # Source/Unix installs need FFmpeg, FFprobe and Deno separately (see Releases/README.md).
 # Windows portable/Setup bundles them; they are not pip packages.
 
-yt-dlp[default]>=2026.8.19
+yt-dlp[default]>=2026.12.12
 certifi>=2024.2.2
