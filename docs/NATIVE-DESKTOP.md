@@ -2,6 +2,20 @@
 
 The visual baseline is the published 4.7.6 desktop and the checked-in palettes, icon, and screenshot. The Rust window uses egui with the OpenGL backend and Windows dialogs. A separate Python worker handles link scans, release checks, and downloads. The native build uses a separate preferences file so it can run beside the stable portable.
 
+## YT access and queue recovery in 4.8.7
+
+Previews and downloads start with public access. Under **Options → YT access**, choose an existing browser profile to allow automatic recovery on restricted YouTube links. **Open YouTube** opens the selected profile for sign-in. Verify playback there and use **Retry failed**. Choose **Public only** to turn off account use. The app stores the profile identifier and passes it to yt-dlp when needed. It never asks for a password or a cookie export. Browser protection can prevent session access. Keep those protections enabled. Private videos require an invitation and age-restricted videos may require a verified adult account. [yt-dlp warns of account suspension risk](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies).
+
+Quality is a ceiling. For a restricted full video, the worker checks the selected profile if public quality is below the ceiling. When the profile check fails, a playable public stream can still be saved. The terminal shows the measured resolution and any shortfall. After a batch the queue shows failures first, preserving order within each group. Hover a failed row for details. Copy turns green for five seconds.
+
+On a fresh launch, **Quick guide** introduces Download, Queue, Terminal and YT access. **Got it** closes it. The header button reopens it for 14 days after first launch, then disappears. Opening Quick guide, Options or Terminal closes the other panels. Existing preferences and recovered queues skip the welcome panel. **Always on top** and **Open folder after downloads** start off, **Interface size** starts at 100%, and **Skip already downloaded items** starts on.
+
+Profile changes save immediately. In-place updates reuse the same settings folder. **Remember across versions** starts checked and shares just the browser and profile identifier when you choose a profile. A fresh Windows user starts with public access. An explicit folder-specific choice, including **Public only**, takes priority. Unchecking sharing keeps the current local selection and clears the shared default. Missing profiles fall back to public access.
+
+The **YT access** dropdown beside the tagline changes the same profile as Options. It identifies the selected browser profile, not the signed-in YouTube account. Use Options to refresh the list, open YouTube or change whether the choice is remembered. Changes apply to new downloads and retries.
+
+For public YouTube video downloads, the first HTTPS request uses the selected format from the current metadata check. Retries refresh the stream link. Signed-in sessions and live videos keep their separate extraction step.
+
 ## Build and run on Windows
 
 `scripts/build_native_desktop.ps1` builds the Rust executable and packages the headless Python worker, yt-dlp, FFmpeg, FFprobe, and Deno. Run `build/rust-desktop-next/YT-Duo.exe` and keep the worker directory beside it. A source checkout can also run the Cargo executable with a local Python installation. Existing pinned media build prerequisites still apply.

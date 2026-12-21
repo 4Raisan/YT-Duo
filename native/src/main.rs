@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod access;
 mod queue_store;
@@ -94,11 +94,34 @@ struct Download {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
     Closed,
+    Guide,
     Options,
     Terminal,
 }
 
+const GUIDE_SECONDS: u64 = 14 * 24 * 60 * 60;
+
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn guide_remaining(first: u64, now: u64) -> u64 {
+    GUIDE_SECONDS.saturating_sub(now.saturating_sub(first))
+}
+
 impl Panel {
+    fn initial(has_queue: bool, has_preferences: bool) -> Self {
+        if has_queue {
+            Self::Options
+        } else if has_preferences {
+            Self::Closed
+        } else {
+            Self::Guide
+        }
+    }
+
     fn toggle(&mut self, panel: Self) {
         *self = if *self == panel { Self::Closed } else { panel };
     }
@@ -128,6 +151,7 @@ struct Desktop {
     speed: String,
     updater: updater::Updater,
     panel: Panel,
+    guide_started: u64,
     split: bool,
     split_attempted: bool,
     from: SplitClock,
@@ -173,17 +197,33 @@ impl Desktop {
         let mut rows = rows;
         failures_first(&mut rows, |(_, item)| item.status);
         let queue: Vec<_> = rows.iter().map(|(url, _)| url.clone()).collect();
-        let panel = if queue.is_empty() {
-            Panel::Closed
-        } else {
-            Panel::Options
-        };
+        let panel = Panel::initial(
+            !queue.is_empty(),
+            preferences.exists() || state.join("config.json").exists(),
+        );
         let mut prefs: Value = [&preferences, &state.join("config.json")]
             .iter()
             .find_map(|file| serde_json::from_slice(&fs::read(file).ok()?).ok())
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
         access::restore(&mut prefs);
+        apply_defaults(&mut prefs);
+        // Older builds have no timestamp. Use the original settings file's creation
+        // time so an in-place upgrade does not restart the welcome period.
+        let guide_started = prefs["guide_started"].as_u64().unwrap_or_else(|| {
+            unix_seconds(
+                fs::metadata(&preferences)
+                    .and_then(|m| m.created())
+                    .unwrap_or_else(|_| SystemTime::now()),
+            )
+        });
+        prefs["guide_started"] = json!(guide_started);
+        if prefs["always_on_top"] == true {
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+        }
         let output = prefs["output_dir"]
             .as_str()
             .map(str::to_owned)
@@ -248,6 +288,7 @@ impl Desktop {
             transfer: String::new(),
             speed: String::new(),
             panel,
+            guide_started,
             split: false,
             split_attempted: false,
             from: SplitClock::new(0),
@@ -653,7 +694,7 @@ impl Desktop {
             json!({"items": items, "settings": {"numbered": numbered}}),
         ));
         self.paused = false;
-        if self.panel == Panel::Closed {
+        if matches!(self.panel, Panel::Closed | Panel::Guide) {
             self.panel = Panel::Terminal;
         }
         self.progress = Some(0.0);
@@ -1127,6 +1168,51 @@ fn concise_diagnostic(line: &str) -> Option<String> {
     None
 }
 
+fn apply_defaults(prefs: &mut Value) {
+    for (key, default) in [
+        ("always_on_top", json!(false)),
+        ("open_after_download", json!(false)),
+        ("font_scale", json!(100)),
+        ("use_archive", json!(true)),
+    ] {
+        if prefs[key].is_null() {
+            prefs[key] = default;
+        }
+    }
+}
+
+fn quick_guide(ui: &mut egui::Ui, palette: &Value, panel: &mut Panel) {
+    let accent = color(palette, "accent");
+    egui::Frame::new()
+        .fill(color(palette, "surface"))
+        .stroke(egui::Stroke::new(1., color(palette, "border")))
+        .inner_margin(14)
+        .corner_radius(10)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Welcome to YT-Duo").size(19.).strong().color(color(palette, "text")));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary(ui, "Got it", palette, 68.).clicked() {
+                        *panel = Panel::Closed;
+                    }
+                });
+            });
+            for (index, (title, hint)) in [
+                ("Download", "Paste a link, choose Video or Music, check quality and Save to, then click Download."),
+                ("Queue", "Use + Queue for each link. Review the list in Options, then click Start queue."),
+                ("Terminal", "Open Terminal for progress, saved quality and help with failed downloads."),
+                ("YouTube access", "For 18+ or private videos, choose a profile in Options that can play the video."),
+            ].iter().enumerate() {
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new(format!("{:02}",index+1)).color(accent).strong());
+                    ui.add_sized([112.,18.],egui::Label::new(RichText::new(*title).strong().color(color(palette,"text"))).halign(egui::Align::Min));
+                    ui.add(egui::Label::new(RichText::new(*hint).color(color(palette,"text_dim"))).wrap());
+                });
+            }
+        });
+}
+
 fn pill(ui: &mut egui::Ui, text: &str, selected: bool, palette: &Value) -> egui::Response {
     let ink = color(palette, if selected { "accent" } else { "text" });
     let fill = color(
@@ -1231,16 +1317,24 @@ fn paint_triangle(ui: &egui::Ui, center: egui::Pos2, direction: Triangle, ink: C
     ));
 }
 
+fn menu_button(ui: &mut egui::Ui, title: &str, selected: bool, palette: &Value) -> egui::Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding.x = 11.;
+        pill(ui, title, selected, palette)
+    })
+    .inner
+}
+
 fn disclosure(
     ui: &mut egui::Ui,
     title: &str,
     direction: Triangle,
     palette: &Value,
 ) -> egui::Response {
-    let button = pill(ui, &format!("{title}    "), false, palette);
+    let button = menu_button(ui, &format!("{title}    "), false, palette);
     paint_triangle(
         ui,
-        egui::pos2(button.rect.right() - 9.0, button.rect.center().y),
+        egui::pos2(button.rect.right() - 13.0, button.rect.center().y),
         direction,
         color(palette, "text"),
     );
@@ -1298,6 +1392,14 @@ impl eframe::App for Desktop {
             }
         }
         self.preview_tick(&ctx);
+        let remaining = guide_remaining(self.guide_started, unix_seconds(SystemTime::now()));
+        if remaining == 0 {
+            if self.panel == Panel::Guide {
+                self.panel = Panel::Closed;
+            }
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(remaining));
+        }
         let name = self.prefs["theme"].as_str().unwrap_or("dark");
         let palette = self.themes["palettes"]
             .get(name)
@@ -1376,11 +1478,11 @@ impl eframe::App for Desktop {
                         if compact_control(ui, "−", "Minimize", 28.0, true, &palette).clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
-                        let themes = pill(ui, "Themes    ", false, &palette);
+                        let themes = menu_button(ui, "Themes    ", false, &palette);
                         let popup = egui::Popup::menu(&themes);
                         paint_triangle(
                             ui,
-                            egui::pos2(themes.rect.right() - 9.0, themes.rect.center().y),
+                            egui::pos2(themes.rect.right() - 13.0, themes.rect.center().y),
                             if popup.is_open() {
                                 Triangle::Up
                             } else {
@@ -1407,7 +1509,7 @@ impl eframe::App for Desktop {
                                 }
                             }
                         });
-                        if disclosure(
+                        let options = disclosure(
                             ui,
                             "Options",
                             if self.panel == Panel::Options {
@@ -1416,11 +1518,30 @@ impl eframe::App for Desktop {
                                 Triangle::Down
                             },
                             &palette,
-                        )
-                        .clicked()
-                        {
+                        );
+                        if options.clicked() {
                             self.panel.toggle(Panel::Options);
                         }
+                        let leftmost = if remaining > 0 {
+                            let guide = menu_button(
+                                ui,
+                                "Quick guide",
+                                self.panel == Panel::Guide,
+                                &palette,
+                            );
+                            if guide.clicked() {
+                                self.panel.toggle(Panel::Guide);
+                            }
+                            guide.rect
+                        } else {
+                            options.rect
+                        };
+                        #[cfg(windows)]
+                        window_chrome::set_drag_area(
+                            leftmost.left() - 3.,
+                            leftmost.bottom(),
+                            ctx.pixels_per_point(),
+                        );
                     });
                 });
                 ui.horizontal(|ui| {
@@ -1515,6 +1636,9 @@ impl eframe::App for Desktop {
                         start |= primary(ui, "Download", &palette, 86.0).clicked();
                         if pill(ui, "+ Queue", false, &palette).clicked() {
                             let urls = self.enqueue(self.links());
+                            if !urls.is_empty() && self.panel == Panel::Guide {
+                                self.panel = Panel::Options;
+                            }
                             if active && !urls.is_empty() {
                                 self.send(
                                     json!({"action":"add","items":self.queue_payload(&urls)}),
@@ -1771,6 +1895,9 @@ impl eframe::App for Desktop {
                         );
                     }
 
+                    if self.panel == Panel::Guide {
+                        quick_guide(ui, &palette, &mut self.panel);
+                    }
                     if self.panel == Panel::Options {
                         egui::Frame::new()
                             .fill(color(&palette, "surface"))
@@ -1786,7 +1913,7 @@ impl eframe::App for Desktop {
                                 let mut top =
                                     self.prefs["always_on_top"].as_bool().unwrap_or(false);
                                 let mut scale = self.prefs["font_scale"].as_i64().unwrap_or(100);
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if ui.checkbox(&mut top, "Always on top").changed() {
                                         self.prefs["always_on_top"] = json!(top);
                                         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -1798,6 +1925,10 @@ impl eframe::App for Desktop {
                                         ));
                                     }
                                     ui.checkbox(&mut open, "Open folder after downloads");
+                                    ui.add_space(6.);
+                                    ui.separator();
+                                    ui.add_space(6.);
+                                    ui.label("Interface size");
                                     egui::ComboBox::from_id_salt("font-scale")
                                         .selected_text(format!("{scale}%"))
                                         .show_ui(ui, |ui| {
@@ -2023,6 +2154,8 @@ impl eframe::App for Desktop {
                         .clicked()
                         {
                             self.panel.toggle(Panel::Terminal);
+                            // The upper panels have already been laid out for this pass.
+                            ctx.request_discard("switch to or from Terminal");
                         }
                         if active {
                             if pill(
@@ -2222,6 +2355,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([730.0, MIN_WINDOW_HEIGHT])
         .with_min_inner_size([675.0, MIN_WINDOW_HEIGHT])
+        .with_maximize_button(false)
         .with_decorations(false);
     if let Ok(icon) = image::load_from_memory(ICON) {
         let icon = icon.into_rgba8();
@@ -2253,6 +2387,42 @@ mod layout_tests {
     use eframe::egui;
     use serde_json::Value;
 
+    #[test]
+    fn guide_expires_after_fourteen_days() {
+        let start = 100;
+        assert_eq!(super::guide_remaining(start, start + 14 * 86400 - 1), 1);
+        assert_eq!(super::guide_remaining(start, start + 14 * 86400), 0);
+        assert_eq!(super::guide_remaining(start, start + 30 * 86400), 0);
+    }
+
+    #[test]
+    fn all_three_panels_replace_each_other() {
+        for mut panel in [Panel::Guide, Panel::Options, Panel::Terminal] {
+            for target in [Panel::Terminal, Panel::Guide, Panel::Options, Panel::Guide] {
+                let old = panel;
+                panel.toggle(target);
+                assert!(panel == if old == target { Panel::Closed } else { target });
+            }
+        }
+    }
+
+    #[test]
+    fn first_launch_defaults_and_returning_users() {
+        let mut prefs = serde_json::json!({});
+        super::apply_defaults(&mut prefs);
+        assert_eq!(
+            prefs,
+            serde_json::json!({"always_on_top":false,"open_after_download":false,"font_scale":100,"use_archive":true})
+        );
+        prefs["open_after_download"] = Value::Bool(true);
+        prefs["font_scale"] = 125.into();
+        super::apply_defaults(&mut prefs);
+        assert_eq!(prefs["font_scale"], 125);
+        assert_eq!(prefs["open_after_download"], true);
+        assert!(Panel::initial(false, false) == Panel::Guide);
+        assert!(Panel::initial(false, true) == Panel::Closed);
+        assert!(Panel::initial(true, false) == Panel::Options);
+    }
 
     #[test]
     fn failures_lead_across_pages_without_reordering_other_rows() {

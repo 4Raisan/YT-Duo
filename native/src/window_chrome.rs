@@ -1,13 +1,34 @@
 use eframe::CreationContext;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::cell::Cell;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     UI::{
         HiDpi::GetDpiForWindow,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-        WindowsAndMessaging::{GetWindowRect, HTCAPTION, HTCLIENT, WM_NCDESTROY, WM_NCHITTEST},
+        WindowsAndMessaging::{
+            GetWindowRect, HTCAPTION, HTCLIENT, SC_MAXIMIZE, WM_NCDESTROY, WM_NCHITTEST,
+            WM_NCLBUTTONDBLCLK, WM_SYSCOMMAND,
+        },
     },
 };
+
+thread_local! {
+    // The desktop's UI and native window callback run on the same thread.
+    static DRAG_AREA: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+}
+
+pub fn set_drag_area(right: f32, bottom: f32, pixels_per_point: f32) {
+    DRAG_AREA.set((
+        (right * pixels_per_point).floor() as i32,
+        (bottom * pixels_per_point).floor() as i32,
+    ));
+}
+
+fn blocks_maximize(message: u32, param: WPARAM) -> bool {
+    (message == WM_NCLBUTTONDBLCLK && param == HTCAPTION as WPARAM)
+        || (message == WM_SYSCOMMAND && (param & 0xfff0) == SC_MAXIMIZE as WPARAM)
+}
 
 pub fn enable_caption_drag(context: &CreationContext<'_>) {
     let Ok(handle) = context.window_handle() else {
@@ -27,6 +48,9 @@ unsafe extern "system" fn hit_test(
     subclass: usize,
     _data: usize,
 ) -> LRESULT {
+    if blocks_maximize(message, wparam) {
+        return 0;
+    }
     if message == WM_NCDESTROY {
         unsafe { RemoveWindowSubclass(window, Some(hit_test), subclass) };
     }
@@ -50,7 +74,8 @@ unsafe extern "system" fn hit_test(
     let width = rect.right - rect.left;
     let top_strip = (0..(11 * dpi / 96)).contains(&y);
     // The title, icon, and blank header area drag; right-side buttons stay clickable.
-    let title_row = (0..(48 * dpi / 96)).contains(&y) && x < width - 285 * dpi / 96;
+    let (right, bottom) = DRAG_AREA.get();
+    let title_row = (0..bottom).contains(&y) && x < right;
     let height = rect.bottom - rect.top;
     let grip_width = 90 * dpi / 96;
     let bottom_grip =
@@ -59,4 +84,16 @@ unsafe extern "system" fn hit_test(
         return HTCAPTION as LRESULT;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn block_caption_double_click_and_maximize_only() {
+        assert!(blocks_maximize(WM_NCLBUTTONDBLCLK, HTCAPTION as WPARAM));
+        assert!(blocks_maximize(WM_SYSCOMMAND, SC_MAXIMIZE as WPARAM | 2));
+        assert!(!blocks_maximize(WM_NCHITTEST, 0));
+        assert!(!blocks_maximize(WM_SYSCOMMAND, 0xf020)); // minimize
+    }
 }
