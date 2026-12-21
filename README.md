@@ -18,11 +18,11 @@
 
 ## Download
 
-**[Windows 4.8.6](https://github.com/4Raisan/YT-Duo/releases/tag/v4.8.6) · [Legacy 4.7.6](https://github.com/4Raisan/YT-Duo/releases/tag/v4.7.6)**
+**[Windows 4.8.7](https://github.com/4Raisan/YT-Duo/releases/tag/v4.8.7) · [Legacy 4.7.6](https://github.com/4Raisan/YT-Duo/releases/tag/v4.7.6)**
 
 | Platform | Download |
 | --- | --- |
-| Windows 10/11 x64 | [Portable EXE](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.6/YT-Duo-4.8.6-Windows-Portable.exe) · [Portable ZIP](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.6/YT-Duo-4.8.6-Portable.zip) · [Setup](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.6/YT-Duo-4.8.6-Setup.exe) |
+| Windows 10/11 x64 | [Portable EXE](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.7/YT-Duo-4.8.7-Windows-Portable.exe) · [Portable ZIP](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.7/YT-Duo-4.8.7-Portable.zip) · [Setup](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.7/YT-Duo-4.8.7-Setup.exe) |
 | Linux | [Launcher](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-Linux.sh) |
 | macOS | [Launcher](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-macOS.command) |
 
@@ -30,9 +30,9 @@
 
 **Linux/macOS and source installs:** follow the [dependency setup guide](Releases/README.md#dependencies).
 
-For Windows 4.8.6, run the Portable EXE, extract the entire Portable ZIP, or run Setup. Users of a 4.7.x Windows build should run Setup manually once. Windows builds are unsigned. Unix downloads are Python launchers, not native app bundles; native macOS GUI execution is unverified. See the [download guide](Releases/README.md) for setup, [source ZIP](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-source.zip), and [checksums](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.6/SHA256SUMS.txt).
+For Windows 4.8.7, run the Portable EXE, extract the entire Portable ZIP, or run Setup. Users of a 4.7.x Windows build should run Setup manually once. Windows builds are unsigned. Unix downloads are Python launchers, not native app bundles; native macOS GUI execution is unverified. See the [download guide](Releases/README.md) for setup, [source ZIP](https://github.com/4Raisan/YT-Duo/releases/download/v4.7.6/YT-Duo-4.7.6-source.zip), and [checksums](https://github.com/4Raisan/YT-Duo/releases/download/v4.8.7/SHA256SUMS.txt).
 
-Windows 4.8.6 restores unfinished downloads as **Paused** after a close or crash. Open YT-Duo and select **Resume queue** to continue. See [how queue recovery works](docs/NATIVE-DESKTOP.md#resume-after-closing-or-a-crash).
+Windows 4.8.7 restores unfinished downloads as **Paused** after a close or crash. Open YT-Duo and select **Resume queue** to continue. See [how queue recovery works](docs/NATIVE-DESKTOP.md#resume-after-closing-or-a-crash).
 
 For newer downloads, see the [latest release](https://github.com/4Raisan/YT-Duo/releases/latest).
 
