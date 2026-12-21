@@ -135,6 +135,7 @@ struct Desktop {
     audio: bool,
     automatic: bool,
     selected: Option<usize>,
+    copied: HashMap<String, Instant>,
     profiles: Vec<access::Profile>,
     paused: bool,
     confirm: Option<String>,
@@ -169,6 +170,8 @@ impl Desktop {
                 Some(format!("Could not open saved queue. {error}")),
             ),
         };
+        let mut rows = rows;
+        failures_first(&mut rows, |(_, item)| item.status);
         let queue: Vec<_> = rows.iter().map(|(url, _)| url.clone()).collect();
         let panel = if queue.is_empty() {
             Panel::Closed
@@ -252,6 +255,7 @@ impl Desktop {
             audio: false,
             automatic: false,
             selected: None,
+            copied: HashMap::new(),
             profiles: access::discover(),
             paused: false,
             confirm: None,
@@ -818,6 +822,16 @@ impl Desktop {
                 )),
                 "confirm_redownload" => self.confirm = d["url"].as_str().map(str::to_owned),
                 "batch_done" => {
+                    if self
+                        .queue
+                        .iter()
+                        .any(|url| self.queue_items[url].status == QueueStatus::Failed)
+                    {
+                        failures_first(&mut self.queue, |url| self.queue_items[url].status);
+                        self.selected = None;
+                        self.queue_page = 0;
+                        self.checkpoint_queue();
+                    }
                     let label = if d["cancelled"].as_bool().unwrap_or(false) {
                         "Stopped"
                     } else {
@@ -1802,6 +1816,7 @@ impl eframe::App for Desktop {
                                 self.prefs["font_scale"] = json!(scale);
 
                                 self.access_controls(ui, false);
+                                self.copied.retain(|_, expiry| *expiry > Instant::now());
                                 ui.label(RichText::new("Queue").strong());
                                 let pages = self.queue.len().div_ceil(3).max(1);
                                 self.queue_page = self.queue_page.min(pages - 1);
@@ -1826,22 +1841,58 @@ impl eframe::App for Desktop {
                                             format!("{url}\n{}", item.detail)
                                         };
                                         ui.horizontal(|ui| {
+                                            ui.label(format!("{}.", index + 1));
                                             queue_status_mark(ui, item.status, &palette);
                                             ui.label(
-                                                RichText::new(item.status.label())
-                                                    .color(color(&palette, "text_dim"))
-                                                    .strong(),
+                                                RichText::new(match item.status {
+                                                    QueueStatus::Failed
+                                                        if item.detail.starts_with("18+") =>
+                                                    {
+                                                        "Failed · 18+"
+                                                    }
+                                                    QueueStatus::Failed
+                                                        if item
+                                                            .detail
+                                                            .starts_with("Private video") =>
+                                                    {
+                                                        "Failed · Private"
+                                                    }
+                                                    _ => item.status.label(),
+                                                })
+                                                .color(color(&palette, "text_dim"))
+                                                .strong(),
                                             )
                                             .on_hover_text(&tip);
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
+                                                    let copy = if self.copied.contains_key(url) {
+                                                        egui::Button::new(
+                                                            RichText::new("Copied")
+                                                                .color(Color32::WHITE)
+                                                                .strong(),
+                                                        )
+                                                        .fill(Color32::from_rgb(17, 120, 70))
+                                                    } else {
+                                                        egui::Button::new("Copy")
+                                                    };
                                                     if ui
-                                                        .small_button("Copy")
+                                                        .add(
+                                                            copy.min_size(egui::vec2(68., 28.))
+                                                                .corner_radius(9),
+                                                        )
                                                         .on_hover_text("Copy link")
                                                         .clicked()
                                                     {
                                                         ctx.copy_text(url.clone());
+                                                        self.copied.insert(
+                                                            url.clone(),
+                                                            Instant::now() + Duration::from_secs(5),
+                                                        );
+                                                        ctx.request_repaint();
+                                                        ctx.request_repaint_after(
+                                                            Duration::from_secs(5),
+                                                        );
                                                     }
                                                     let action = match item.status {
                                                         QueueStatus::Failed => "Retry",
@@ -1853,27 +1904,37 @@ impl eframe::App for Desktop {
                                                             !active,
                                                             if item.status == QueueStatus::Failed {
                                                                 retry_button(action, &palette)
-                                                                    .small()
                                                             } else {
-                                                                egui::Button::new(action).small()
-                                                            },
+                                                                egui::Button::new(action)
+                                                            }
+                                                            .min_size(egui::vec2(94., 28.))
+                                                            .corner_radius(9),
                                                         )
                                                         .clicked()
                                                     {
                                                         run_row = Some(url.clone());
                                                     }
                                                     let row = ui
-                                                        .add(
-                                                            egui::Button::new(
+                                                        .add_sized(
+                                                            [ui.available_width(), 28.],
+                                                            egui::Label::new(
                                                                 RichText::new(title)
-                                                                    .color(color(&palette, "text")),
+                                                                    .color(color(&palette, "text"))
+                                                                    .background_color(
+                                                                        if self.selected
+                                                                            == Some(index)
+                                                                        {
+                                                                            color(
+                                                                                &palette,
+                                                                                "surface_hi",
+                                                                            )
+                                                                        } else {
+                                                                            Color32::TRANSPARENT
+                                                                        },
+                                                                    ),
                                                             )
-                                                            .fill(if self.selected == Some(index) {
-                                                                color(&palette, "surface_hi")
-                                                            } else {
-                                                                Color32::TRANSPARENT
-                                                            })
-                                                            .stroke(egui::Stroke::NONE)
+                                                            .halign(egui::Align::Min)
+                                                            .sense(egui::Sense::click())
                                                             .truncate(),
                                                         )
                                                         .on_hover_text(&tip);
@@ -1896,7 +1957,7 @@ impl eframe::App for Desktop {
                                         if ui
                                             .add_enabled(
                                                 self.queue_page > 0,
-                                                egui::Button::new("Previous"),
+                                                egui::Button::new("Previous").corner_radius(8),
                                             )
                                             .clicked()
                                         {
@@ -1906,7 +1967,7 @@ impl eframe::App for Desktop {
                                         if ui
                                             .add_enabled(
                                                 self.queue_page + 1 < pages,
-                                                egui::Button::new("Next"),
+                                                egui::Button::new("Next").corner_radius(8),
                                             )
                                             .clicked()
                                         {
@@ -1916,7 +1977,13 @@ impl eframe::App for Desktop {
                                 }
                                 ui.add_enabled_ui(!active, |ui| {
                                     ui.horizontal(|ui| {
-                                        if ui.button("Remove selected").clicked() {
+                                        if ui
+                                            .add(
+                                                egui::Button::new("Remove selected")
+                                                    .corner_radius(8),
+                                            )
+                                            .clicked()
+                                        {
                                             if let Some(index) = self
                                                 .selected
                                                 .take()
@@ -1927,7 +1994,10 @@ impl eframe::App for Desktop {
                                                 self.checkpoint_queue();
                                             }
                                         }
-                                        if ui.button("Clear").clicked() {
+                                        if ui
+                                            .add(egui::Button::new("Clear").corner_radius(8))
+                                            .clicked()
+                                        {
                                             self.queue.clear();
                                             self.queue_items.clear();
                                             self.title_pending.clear();
@@ -2173,11 +2243,29 @@ fn main() -> eframe::Result {
     )
 }
 
+fn failures_first<T>(rows: &mut [T], status: impl Fn(&T) -> QueueStatus) {
+    rows.sort_by_key(|row| status(row) != QueueStatus::Failed);
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::{Panel, THEMES, concise_diagnostic, draw_download_progress};
     use eframe::egui;
     use serde_json::Value;
+
+
+    #[test]
+    fn failures_lead_across_pages_without_reordering_other_rows() {
+        use super::QueueStatus::*;
+        let mut rows: Vec<_> = (1..=15).collect();
+        super::failures_first(&mut rows, |i| match i {
+            4 | 8 | 14 => Failed,
+            5 => Skipped,
+            9 => Paused,
+            _ => Saved,
+        });
+        assert_eq!(rows, [4, 8, 14, 1, 2, 3, 5, 6, 7, 9, 10, 11, 12, 13, 15]);
+    }
 
     #[test]
     fn progress_keeps_a_fixed_height_and_leaves_room_for_the_footer() {
